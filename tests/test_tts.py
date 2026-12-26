@@ -73,7 +73,7 @@ def test_build_output_paths_avoids_duplicate_id_when_title_equals_id(tmp_path: P
 def test_synthesize_speech_and_save_dubbing_output_writes_txt_and_mp3(tmp_path: Path) -> None:
     captured: dict[str, str] = {}
 
-    class FakeCommunicate:
+    class RecordingCommunicate:
         def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
             captured["text"] = text
             captured["voice"] = voice
@@ -89,7 +89,7 @@ def test_synthesize_speech_and_save_dubbing_output_writes_txt_and_mp3(tmp_path: 
         output_dir=tmp_path,
         voice="ar-EG-SalmaNeural",
         rate=10,
-        communicator_factory=FakeCommunicate,
+        communicator_factory=RecordingCommunicate,
     )
 
     assert txt_path.exists()
@@ -101,6 +101,34 @@ def test_synthesize_speech_and_save_dubbing_output_writes_txt_and_mp3(tmp_path: 
         "voice": "ar-EG-SalmaNeural",
         "rate": "+10%",
     }
+
+
+def test_synthesize_speech_supports_async_save_fallback(tmp_path: Path) -> None:
+    class AsyncOnlyCommunicate:
+        def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
+            pass
+
+        async def save(self, audio_fname: str) -> None:
+            Path(audio_fname).write_bytes(b"ASYNC-MP3")
+
+    out = synthesize_speech(
+        "مرحباً بكم في عالم RAG.",
+        tmp_path / "async.mp3",
+        communicator_factory=AsyncOnlyCommunicate,
+    )
+    assert out.read_bytes() == b"ASYNC-MP3"
+
+
+def test_save_dubbing_output_leaves_no_orphan_txt_when_rate_invalid(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        save_dubbing_output(
+            script_text="نص عربي سليم.",
+            title="Should Not Write",
+            video_id="dQw4w9WgXcQ",
+            output_dir=tmp_path,
+            rate="+99%",
+        )
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_synthesize_speech_rejects_empty_text(tmp_path: Path) -> None:

@@ -4,19 +4,11 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Callable, Mapping, Protocol
+from typing import Iterable, Mapping, Protocol
 
 from dotenv import load_dotenv
 
-from src.models import (
-    ArabicStyle,
-    DubbingMode,
-    ProviderFailure,
-    ProviderName,
-    TranslationResult,
-)
-from src.prompts import build_synthesis_prompts, build_translation_prompts
-from src.sanitizer import sanitize_for_tts
+from src.models import ProviderFailure, ProviderName, TranslationResult
 
 PROVIDER_PRIORITY: tuple[ProviderName, ...] = (
     ProviderName.GEMINI,
@@ -31,6 +23,7 @@ DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+LOCAL_ENDPOINT_FALLBACK_KEY = "local-no-key"
 
 
 class ProviderError(RuntimeError):
@@ -44,12 +37,12 @@ class ProviderRateLimitError(ProviderError):
 class AllProvidersFailedError(RuntimeError):
     """Raised when every AI Provider in the Fallback Chain fails."""
 
-    def __init__(self, failures: list[ProviderFailure]) -> None:
+    def __init__(self, failures: list[ProviderFailure], *, no_configured_providers: bool = False) -> None:
         self.failures = tuple(failures)
-        if not failures:
+        if no_configured_providers or not failures:
             msg = (
                 "No AI providers are configured. Copy .env.example to .env and add at least one "
-                "API key (GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, or CUSTOM_OPENAI_*)."
+                "API key (GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, or CUSTOM_OPENAI_BASE_URL + CUSTOM_OPENAI_MODEL)."
             )
         else:
             details = "; ".join(
@@ -114,17 +107,44 @@ class RouterConfig:
             custom_model=_get("CUSTOM_OPENAI_MODEL"),
         )
 
-    def configured_providers(self) -> list[ProviderName]:
-        available: list[ProviderName] = []
+    def build_providers(self) -> dict[str, LLMProvider]:
+        """Instantiate adapters for every configured AI Provider."""
+        providers: dict[str, LLMProvider] = {}
         if self.gemini_api_key:
-            available.append(ProviderName.GEMINI)
+            providers[ProviderName.GEMINI.value] = GeminiProvider(
+                api_key=self.gemini_api_key,
+                model=self.gemini_model,
+            )
         if self.groq_api_key:
-            available.append(ProviderName.GROQ)
+            providers[ProviderName.GROQ.value] = OpenAICompatibleProvider(
+                name=ProviderName.GROQ.value,
+                api_key=self.groq_api_key,
+                base_url=GROQ_BASE_URL,
+                model=self.groq_model,
+            )
         if self.openrouter_api_key:
-            available.append(ProviderName.OPENROUTER)
-        if self.custom_base_url and self.custom_api_key and self.custom_model:
-            available.append(ProviderName.CUSTOM)
-        return available
+            headers = {
+                "HTTP-Referer": self.openrouter_site_url,
+                "X-Title": self.openrouter_app_name,
+            }
+            providers[ProviderName.OPENROUTER.value] = OpenAICompatibleProvider(
+                name=ProviderName.OPENROUTER.value,
+                api_key=self.openrouter_api_key,
+                base_url=OPENROUTER_BASE_URL,
+                model=self.openrouter_model,
+                default_headers=headers,
+            )
+        if self.custom_base_url and self.custom_model:
+            providers[ProviderName.CUSTOM.value] = OpenAICompatibleProvider(
+                name=ProviderName.CUSTOM.value,
+                api_key=self.custom_api_key or LOCAL_ENDPOINT_FALLBACK_KEY,
+                base_url=self.custom_base_url,
+                model=self.custom_model,
+            )
+        return providers
+
+    def configured_providers(self) -> list[ProviderName]:
+        return [ProviderName(name) for name in self.build_providers()]
 
 
 class GeminiProvider:
@@ -132,10 +152,16 @@ class GeminiProvider:
 
     name = ProviderName.GEMINI.value
 
-    def __init__(self, api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_GEMINI_MODEL,
+        *,
+        client: object | None = None,
+    ) -> None:
         self._api_key = api_key
         self.model = model
-        self._client = None
+        self._client = client
 
     def _get_client(self):
         if self._client is None:
@@ -187,6 +213,7 @@ class OpenAICompatibleProvider:
         model: str,
         default_headers: dict[str, str] | None = None,
         timeout: float = 90.0,
+        client: object | None = None,
     ) -> None:
         self.name = name
         self.model = model
@@ -194,7 +221,7 @@ class OpenAICompatibleProvider:
         self._base_url = base_url
         self._default_headers = default_headers or {}
         self._timeout = timeout
-        self._client = None
+        self._client = client
 
     def _get_client(self):
         if self._client is None:
@@ -243,39 +270,13 @@ class OpenAICompatibleProvider:
 
 def build_providers_from_config(config: RouterConfig) -> dict[str, LLMProvider]:
     """Instantiate configured provider adapters according to RouterConfig."""
-    providers: dict[str, LLMProvider] = {}
-    if config.gemini_api_key:
-        providers[ProviderName.GEMINI.value] = GeminiProvider(
-            api_key=config.gemini_api_key,
-            model=config.gemini_model,
-        )
-    if config.groq_api_key:
-        providers[ProviderName.GROQ.value] = OpenAICompatibleProvider(
-            name=ProviderName.GROQ.value,
-            api_key=config.groq_api_key,
-            base_url=GROQ_BASE_URL,
-            model=config.groq_model,
-        )
-    if config.openrouter_api_key:
-        headers = {
-            "HTTP-Referer": config.openrouter_site_url,
-            "X-Title": config.openrouter_app_name,
-        }
-        providers[ProviderName.OPENROUTER.value] = OpenAICompatibleProvider(
-            name=ProviderName.OPENROUTER.value,
-            api_key=config.openrouter_api_key,
-            base_url=OPENROUTER_BASE_URL,
-            model=config.openrouter_model,
-            default_headers=headers,
-        )
-    if config.custom_base_url and config.custom_api_key and config.custom_model:
-        providers[ProviderName.CUSTOM.value] = OpenAICompatibleProvider(
-            name=ProviderName.CUSTOM.value,
-            api_key=config.custom_api_key,
-            base_url=config.custom_base_url,
-            model=config.custom_model,
-        )
-    return providers
+    return config.build_providers()
+
+
+def _normalize_provider_name(provider: ProviderName | str) -> str:
+    if isinstance(provider, ProviderName):
+        return provider.value
+    return str(provider).strip().lower()
 
 
 class LLMRouter:
@@ -292,7 +293,7 @@ class LLMRouter:
         load_dotenv_file: bool = True,
     ) -> LLMRouter:
         config = RouterConfig.from_env(env=env, load_dotenv_file=load_dotenv_file)
-        return cls(build_providers_from_config(config))
+        return cls(config.build_providers())
 
     @property
     def available_providers(self) -> list[str]:
@@ -300,16 +301,22 @@ class LLMRouter:
         extras = [name for name in self._providers if name not in ordered]
         return ordered + extras
 
-    def resolve_chain(self, preferred_provider: ProviderName | str = ProviderName.AUTO) -> list[str]:
-        pref = (
-            preferred_provider.value
-            if isinstance(preferred_provider, ProviderName)
-            else str(preferred_provider).strip().lower()
-        )
+    def resolve_chain(
+        self,
+        preferred_provider: ProviderName | str = ProviderName.AUTO,
+        *,
+        demoted_providers: Iterable[str] = (),
+    ) -> list[str]:
+        pref = _normalize_provider_name(preferred_provider)
         chain = list(self.available_providers)
         if pref and pref != ProviderName.AUTO.value and pref in chain:
             chain.remove(pref)
             chain.insert(0, pref)
+
+        demoted = [name for name in demoted_providers if name in chain]
+        if demoted:
+            healthy = [name for name in chain if name not in demoted]
+            chain = healthy + demoted
         return chain
 
     def generate(
@@ -318,14 +325,14 @@ class LLMRouter:
         user_prompt: str,
         *,
         preferred_provider: ProviderName | str = ProviderName.AUTO,
+        demoted_providers: Iterable[str] = (),
     ) -> TranslationResult:
-        pref = (
-            preferred_provider.value
-            if isinstance(preferred_provider, ProviderName)
-            else str(preferred_provider).strip().lower()
-        )
-        chain = self.resolve_chain(pref)
+        pref = _normalize_provider_name(preferred_provider)
+        chain = self.resolve_chain(pref, demoted_providers=demoted_providers)
         failures: list[ProviderFailure] = []
+
+        if not chain:
+            raise AllProvidersFailedError([], no_configured_providers=True)
 
         if pref and pref != ProviderName.AUTO.value and pref not in self._providers:
             failures.append(
@@ -335,9 +342,6 @@ class LLMRouter:
                     is_rate_limit=False,
                 )
             )
-
-        if not chain:
-            raise AllProvidersFailedError(failures)
 
         for provider_name in chain:
             adapter = self._providers[provider_name]
@@ -360,58 +364,3 @@ class LLMRouter:
                 )
 
         raise AllProvidersFailedError(failures)
-
-    def translate_chunks(
-        self,
-        chunks: list[str],
-        mode: DubbingMode,
-        style: ArabicStyle,
-        *,
-        preferred_provider: ProviderName | str = ProviderName.AUTO,
-        on_progress: Callable[[int, int, str], None] | None = None,
-    ) -> tuple[str, tuple[str, ...], tuple[ProviderFailure, ...]]:
-        """Translate all Transcript Chunks, stitch seamlessly, and sanitize for TTS."""
-        if not chunks:
-            raise ValueError("Cannot translate an empty transcript.")
-
-        translated_parts: list[str] = []
-        providers_used: list[str] = []
-        all_failures: list[ProviderFailure] = []
-        total = len(chunks)
-
-        for idx, chunk in enumerate(chunks, start=1):
-            sys_prompt, usr_prompt = build_translation_prompts(
-                chunk=chunk,
-                mode=mode,
-                style=style,
-                chunk_index=idx,
-                total_chunks=total,
-            )
-            result = self.generate(
-                sys_prompt,
-                usr_prompt,
-                preferred_provider=preferred_provider,
-            )
-            translated_parts.append(result.text)
-            if result.provider not in providers_used:
-                providers_used.append(result.provider)
-            all_failures.extend(result.failures)
-            if on_progress is not None:
-                on_progress(idx, total, result.provider)
-
-        if mode == DubbingMode.SUMMARY and len(translated_parts) > 1:
-            synth_sys, synth_usr = build_synthesis_prompts(translated_parts, style=style)
-            synth_result = self.generate(
-                synth_sys,
-                synth_usr,
-                preferred_provider=preferred_provider,
-            )
-            raw_script = synth_result.text
-            if synth_result.provider not in providers_used:
-                providers_used.append(synth_result.provider)
-            all_failures.extend(synth_result.failures)
-        else:
-            raw_script = "\n\n".join(part.strip() for part in translated_parts if part.strip())
-
-        clean_script = sanitize_for_tts(raw_script)
-        return clean_script, tuple(providers_used), tuple(all_failures)

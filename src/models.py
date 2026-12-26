@@ -1,8 +1,9 @@
 """Core domain models for yt-tech-dubber.
 
-Vocabulary follows GLOSSARY.md strictly:
-SourceVideo, DubbingMode, ArabicStyle, AIProviderName, VoicePreset,
-ProviderFailure, TranslationResult, ProgressUpdate, DubbingOutput.
+Vocabulary follows GLOSSARY.md:
+SourceVideo, DubbingMode, ArabicStyle, ProviderName, VoicePreset,
+PipelineStage, ProviderFailure, TranslationResult, ProgressUpdate,
+DubbingRequest, DubbingOutput.
 """
 
 from __future__ import annotations
@@ -36,17 +37,26 @@ class ProviderName(str, Enum):
     CUSTOM = "custom"
 
 
+class PipelineStage(str, Enum):
+    """Lifecycle stage emitted by the dubbing pipeline."""
+
+    IDLE = "idle"
+    FETCHING = "fetching"
+    TRANSLATING = "translating"
+    SYNTHESIZING = "synthesizing"
+    DONE = "done"
+
+
 @dataclass(frozen=True)
 class VoicePreset:
     """Curated edge-tts Arabic neural voice configuration."""
 
     voice_id: str
     label: str
-    style: ArabicStyle
-    gender: str
 
 
 DEFAULT_VOICE_ID = "ar-EG-ShakirNeural"
+DEFAULT_SPEECH_RATE_PCT = 5
 DEFAULT_SPEECH_RATE = "+5%"
 MIN_SPEECH_RATE_PCT = -10
 MAX_SPEECH_RATE_PCT = 30
@@ -55,26 +65,18 @@ VOICE_PRESETS: dict[str, VoicePreset] = {
     "ar-EG-ShakirNeural": VoicePreset(
         voice_id="ar-EG-ShakirNeural",
         label="Egyptian Male — Shakir (ar-EG-ShakirNeural)",
-        style=ArabicStyle.EGYPTIAN,
-        gender="male",
     ),
     "ar-EG-SalmaNeural": VoicePreset(
         voice_id="ar-EG-SalmaNeural",
         label="Egyptian Female — Salma (ar-EG-SalmaNeural)",
-        style=ArabicStyle.EGYPTIAN,
-        gender="female",
     ),
     "ar-SA-HamedNeural": VoicePreset(
         voice_id="ar-SA-HamedNeural",
         label="MSA Male — Hamed (ar-SA-HamedNeural)",
-        style=ArabicStyle.MSA,
-        gender="male",
     ),
     "ar-SA-ZariyahNeural": VoicePreset(
         voice_id="ar-SA-ZariyahNeural",
         label="MSA Female — Zariyah (ar-SA-ZariyahNeural)",
-        style=ArabicStyle.MSA,
-        gender="female",
     ),
 }
 
@@ -112,7 +114,7 @@ class TranslationResult:
 class ProgressUpdate:
     """Structured pipeline progress event shared by Gradio UI and CLI."""
 
-    stage: str  # "fetching" | "translating" | "synthesizing" | "done"
+    stage: PipelineStage
     message: str
     progress: float  # 0.0 .. 1.0
 

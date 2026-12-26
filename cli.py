@@ -44,9 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--style",
+        "--dialect",
+        dest="style",
         choices=[s.value for s in ArabicStyle],
         default=ArabicStyle.EGYPTIAN.value,
-        help="Arabic style: egyptian (عامية مصرية منظمة) or msa (فصحى بسيطة).",
+        help="Arabic style / dialect: egyptian (عامية مصرية منظمة) or msa (فصحى بسيطة).",
     )
     parser.add_argument(
         "--voice",
@@ -68,13 +70,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-chunk-chars",
         type=int,
         default=6000,
-        help="Maximum characters per transcript chunk. Default: 6000.",
+        help="Maximum characters per Transcript Chunk (positive integer). Default: 6000.",
     )
     return parser
 
 
 def parse_request(argv: Sequence[str] | None = None) -> DubbingRequest:
     args = build_parser().parse_args(argv)
+    if args.max_chunk_chars <= 0:
+        raise ValueError("--max-chunk-chars must be a positive integer.")
     return DubbingRequest(
         url=args.url,
         provider=ProviderName(args.provider),
@@ -89,7 +93,7 @@ def parse_request(argv: Sequence[str] | None = None) -> DubbingRequest:
 
 def _print_progress(update: ProgressUpdate) -> None:
     pct = int(update.progress * 100)
-    print(f"[{pct:3d}% | {update.stage.upper()}] {update.message}")
+    print(f"[{pct:3d}% | {update.stage.value.upper()}] {update.message}")
 
 
 def main(argv: Sequence[str] | None = None, *, pipeline: DubbingPipeline | None = None) -> int:
@@ -111,8 +115,13 @@ def main(argv: Sequence[str] | None = None, *, pipeline: DubbingPipeline | None 
     print(f"Video ID  : {output.source_video.video_id}")
     print(f"Providers : {', '.join(output.providers_used)}")
     if output.failures:
-        failed = ", ".join(f"{f.provider} ({'429' if f.is_rate_limit else 'err'})" for f in output.failures)
-        print(f"Fallbacks : {failed}")
+        unique_failed = ", ".join(
+            dict.fromkeys(
+                f"{f.provider} ({'429' if f.is_rate_limit else 'err'})"
+                for f in output.failures
+            )
+        )
+        print(f"Fallbacks : {unique_failed}")
     print(f"Script    : {output.script_path}")
     print(f"Audio     : {output.audio_path}")
     return 0

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import pytest
 
 from src.transcript import (
@@ -13,6 +11,7 @@ from src.transcript import (
     fetch_video_title,
     load_source_video,
 )
+from tests.conftest import FakeSnippet
 
 
 @pytest.mark.parametrize(
@@ -49,14 +48,8 @@ def test_extract_video_id_rejects_invalid_inputs(bad_url: str) -> None:
 
 
 def test_fetch_transcript_supports_v1_instance_api() -> None:
-    @dataclass
-    class FakeSnippet:
-        text: str
-        start: float
-        duration: float
-
     class FakeV1Api:
-        def fetch(self, video_id: str, languages: tuple[str, ...] = ("en",)):
+        def fetch(self, video_id: str, languages: list[str] | tuple[str, ...] = ("en",)):
             assert video_id == "dQw4w9WgXcQ"
             return [
                 FakeSnippet(text="Hello agents.", start=0.0, duration=1.5),
@@ -66,6 +59,26 @@ def test_fetch_transcript_supports_v1_instance_api() -> None:
 
     text = fetch_transcript_text("dQw4w9WgXcQ", api_cls=FakeV1Api)
     assert text == "Hello agents. Today we build MCP tools."
+
+
+def test_fetch_transcript_falls_back_to_regional_english_track_on_no_transcript_found() -> None:
+    class NoTranscriptFound(Exception):
+        pass
+
+    class RegionalTrack:
+        language_code = "en-AU"
+
+        def fetch(self):
+            return [FakeSnippet(text="Australian English AI talk.")]
+
+    class FakeV1ApiWithRegional:
+        def fetch(self, video_id: str, languages: list[str]):
+            raise NoTranscriptFound("no exact en match")
+
+        def list(self, video_id: str):
+            return [RegionalTrack()]
+
+    assert fetch_transcript_text("dQw4w9WgXcQ", api_cls=FakeV1ApiWithRegional) == "Australian English AI talk."
 
 
 def test_fetch_transcript_supports_legacy_static_api() -> None:
@@ -83,16 +96,22 @@ def test_fetch_transcript_supports_legacy_static_api() -> None:
     assert text == "Prompt engineering matters. Model routing saves tokens."
 
 
-def test_fetch_video_title_uses_oembed_and_falls_back_to_video_id() -> None:
-    def fake_ok(url: str, timeout: float):
-        assert "oembed" in url
-        return {"title": "Building AI Agents with MCP"}
-
-    def fake_fail(url: str, timeout: float):
-        raise OSError("network offline")
-
-    assert fetch_video_title("dQw4w9WgXcQ", http_get_json=fake_ok) == "Building AI Agents with MCP"
-    assert fetch_video_title("dQw4w9WgXcQ", http_get_json=fake_fail) == "dQw4w9WgXcQ"
+def test_fetch_video_title_handles_oembed_success_null_title_and_failure() -> None:
+    assert (
+        fetch_video_title(
+            "dQw4w9WgXcQ",
+            http_get_json=lambda url, timeout: {"title": "Building AI Agents with MCP"},
+        )
+        == "Building AI Agents with MCP"
+    )
+    assert (
+        fetch_video_title("dQw4w9WgXcQ", http_get_json=lambda url, timeout: {"title": None})
+        == "dQw4w9WgXcQ"
+    )
+    assert (
+        fetch_video_title("dQw4w9WgXcQ", http_get_json=lambda url, timeout: (_ for _ in ()).throw(OSError("offline")))
+        == "dQw4w9WgXcQ"
+    )
 
 
 def test_chunk_transcript_splits_at_sentence_boundaries_without_dropping_text() -> None:
@@ -109,14 +128,12 @@ def test_chunk_transcript_splits_at_sentence_boundaries_without_dropping_text() 
 
     assert len(chunks) >= 3
     assert all(len(c) <= 95 for c in chunks)
-    # Every chunk ends cleanly on a sentence terminator
     assert all(c[-1] in ".!?" for c in chunks)
-    # Rejoining preserves all sentences verbatim
     assert " ".join(chunks) == transcript
 
 
-def test_chunk_transcript_handles_unpunctuated_long_speech_at_word_boundaries() -> None:
-    # Auto-generated YouTube captions often lack periods for long stretches
+def test_chunk_transcript_handles_unpunctuated_long_transcript_at_word_boundaries() -> None:
+    # Auto-generated YouTube Transcripts often lack periods for long stretches
     long_sentence = " ".join(f"token{i}" for i in range(60))
     chunks = chunk_transcript(long_sentence, max_chars=100)
 
@@ -126,10 +143,6 @@ def test_chunk_transcript_handles_unpunctuated_long_speech_at_word_boundaries() 
 
 
 def test_load_source_video_combines_id_title_and_transcript() -> None:
-    @dataclass
-    class FakeSnippet:
-        text: str
-
     class FakeApi:
         def fetch(self, video_id: str, languages=("en",)):
             return [FakeSnippet(text="Docker and RAG in production.")]

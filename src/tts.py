@@ -43,12 +43,10 @@ def format_speech_rate(rate: int | str) -> str:
     return f"{pct:+d}%"
 
 
-def validate_voice(voice: str) -> str:
-    """Return a validated voice ID (accepting curated presets or explicit edge-tts voice IDs)."""
+def resolve_voice(voice: str) -> str:
+    """Normalize a voice ID, falling back to DEFAULT_VOICE_ID when blank."""
     cleaned = (voice or "").strip()
-    if not cleaned:
-        return DEFAULT_VOICE_ID
-    return cleaned
+    return cleaned or DEFAULT_VOICE_ID
 
 
 def _slugify_filename(title: str, max_len: int = 72) -> str:
@@ -92,13 +90,13 @@ def synthesize_speech(
     rate: int | str = DEFAULT_SPEECH_RATE,
     communicator_factory: Callable[..., Any] | None = None,
 ) -> Path:
-    """Synthesize plain-text Arabic script into an MP3 audio file using edge-tts."""
+    """Synthesize plain-text Arabic Dubbing Script into an MP3 audio file using edge-tts."""
     cleaned_text = (text or "").strip()
     if not cleaned_text:
         raise ValueError("Cannot synthesize speech from an empty script.")
 
     formatted_rate = format_speech_rate(rate)
-    chosen_voice = validate_voice(voice)
+    chosen_voice = resolve_voice(voice)
     mp3_path = Path(output_mp3)
     mp3_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -123,16 +121,21 @@ def save_dubbing_output(
     rate: int | str = DEFAULT_SPEECH_RATE,
     communicator_factory: Callable[..., Any] | None = None,
 ) -> tuple[Path, Path]:
-    """Persist both the cleaned Arabic script (.txt) and synthesized audio (.mp3)."""
+    """Validate inputs, synthesize audio (.mp3), and persist the cleaned script (.txt)."""
+    cleaned_text = (script_text or "").strip()
+    if not cleaned_text:
+        raise ValueError("Cannot save dubbing output from an empty script.")
+    formatted_rate = format_speech_rate(rate)
+
     txt_path, mp3_path = build_output_paths(title=title, video_id=video_id, output_dir=output_dir)
-    txt_path.write_text(script_text, encoding="utf-8")
     synthesize_speech(
-        script_text,
+        cleaned_text,
         mp3_path,
         voice=voice,
-        rate=rate,
+        rate=formatted_rate,
         communicator_factory=communicator_factory,
     )
+    txt_path.write_text(cleaned_text, encoding="utf-8")
     return txt_path, mp3_path
 
 

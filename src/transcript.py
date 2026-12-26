@@ -34,10 +34,10 @@ class TranscriptExtractionError(RuntimeError):
 
 
 def extract_video_id(url_or_id: str) -> str:
-    """Extract and validate an 11-character YouTube video ID from any URL format."""
+    """Extract and validate an 11-character YouTube video ID from any YouTube URL format."""
     raw = (url_or_id or "").strip()
     if not raw:
-        raise ValueError("YouTube URL or video ID cannot be empty.")
+        raise ValueError("YouTube URL cannot be empty.")
 
     if _VIDEO_ID_RE.match(raw):
         return raw
@@ -46,7 +46,7 @@ def extract_video_id(url_or_id: str) -> str:
     parsed = urlparse(candidate)
     host = (parsed.hostname or "").lower()
     if host not in _YOUTUBE_HOSTS:
-        raise ValueError(f"Unsupported URL host '{host}': expected a YouTube link.")
+        raise ValueError(f"Unsupported URL host '{host}': expected a YouTube URL.")
 
     path_parts = [part for part in parsed.path.split("/") if part]
     video_id: str | None = None
@@ -54,10 +54,6 @@ def extract_video_id(url_or_id: str) -> str:
     if host.endswith("youtu.be"):
         if path_parts:
             video_id = path_parts[0]
-    elif path_parts and path_parts[0] == "watch":
-        query_v = parse_qs(parsed.query).get("v", [])
-        if query_v:
-            video_id = query_v[0]
     elif len(path_parts) >= 2 and path_parts[0] in _PATH_PREFIXES:
         video_id = path_parts[1]
     else:
@@ -83,13 +79,14 @@ def fetch_video_title(
     http_get_json: Callable[[str, float], dict[str, Any]] | None = None,
     timeout: float = 5.0,
 ) -> str:
-    """Fetch the YouTube video title via oEmbed (no API key needed); fall back to video_id."""
+    """Fetch the Source Video title via oEmbed (no API key needed); fall back to video_id."""
     fetcher = http_get_json or _default_http_get_json
     watch_url = quote(f"https://www.youtube.com/watch?v={video_id}", safe="")
     oembed_url = f"{OEMBED_ENDPOINT}?url={watch_url}&format=json"
     try:
         payload = fetcher(oembed_url, timeout)
-        title = str(payload.get("title", "")).strip()
+        raw_title = payload.get("title") if isinstance(payload, dict) else None
+        title = str(raw_title).strip() if raw_title is not None else ""
         return title or video_id
     except Exception:
         return video_id
@@ -112,6 +109,15 @@ def _normalize_transcript_snippets(snippets: Iterable[Any]) -> str:
     return re.sub(r"\s+", " ", " ".join(parts)).strip()
 
 
+def _find_any_english_track(transcript_list: Any) -> Iterable[Any] | None:
+    """Fallback for regional or auto-generated English tracks (e.g. en-AU, en-CA, en-orig)."""
+    for track in transcript_list:
+        lang_code = str(getattr(track, "language_code", "") or "").lower()
+        if lang_code == "en" or lang_code.startswith("en-"):
+            return track.fetch()
+    return None
+
+
 def _fetch_raw_snippets(
     video_id: str,
     languages: tuple[str, ...],
@@ -126,11 +132,11 @@ def _fetch_raw_snippets(
         try:
             return api.fetch(video_id, languages=lang_list)
         except Exception as fetch_err:
-            if callable(getattr(api, "list", None)):
+            if callable(getattr(api, "list", None)) and type(fetch_err).__name__ == "NoTranscriptFound":
                 try:
-                    transcript_list = api.list(video_id)
-                    transcript = transcript_list.find_transcript(lang_list)
-                    return transcript.fetch()
+                    fallback = _find_any_english_track(api.list(video_id))
+                    if fallback is not None:
+                        return fallback
                 except Exception:
                     pass
             raise fetch_err
@@ -140,11 +146,11 @@ def _fetch_raw_snippets(
         try:
             return api_cls.get_transcript(video_id, languages=lang_list)
         except Exception as legacy_err:
-            if callable(getattr(api_cls, "list_transcripts", None)):
+            if callable(getattr(api_cls, "list_transcripts", None)) and type(legacy_err).__name__ == "NoTranscriptFound":
                 try:
-                    transcript_list = api_cls.list_transcripts(video_id)
-                    transcript = transcript_list.find_transcript(lang_list)
-                    return transcript.fetch()
+                    fallback = _find_any_english_track(api_cls.list_transcripts(video_id))
+                    if fallback is not None:
+                        return fallback
                 except Exception:
                     pass
             raise legacy_err
@@ -160,7 +166,7 @@ def fetch_transcript_text(
     languages: tuple[str, ...] = DEFAULT_ENGLISH_LANGUAGES,
     api_cls: Any = None,
 ) -> str:
-    """Fetch and normalize the English Transcript for a YouTube video ID."""
+    """Fetch and normalize the English Transcript for a Source Video ID."""
     if api_cls is None:
         from youtube_transcript_api import YouTubeTranscriptApi  # local import keeps startup fast
 
@@ -181,29 +187,38 @@ def fetch_transcript_text(
     return text
 
 
-def _split_long_unit(unit: str, max_chars: int) -> list[str]:
-    """Split a single oversized sentence cleanly at word boundaries."""
-    words = unit.split()
-    pieces: list[str] = []
+def _pack_units(
+    units: Iterable[str],
+    max_chars: int,
+    *,
+    on_oversized: Callable[[str], list[str]],
+) -> list[str]:
+    """Greedily pack text units into bounded chunks, delegating oversized items."""
+    packed: list[str] = []
     current = ""
-    for word in words:
-        if len(word) > max_chars:
+    for unit in units:
+        if len(unit) > max_chars:
             if current:
-                pieces.append(current)
+                packed.append(current)
                 current = ""
-            for i in range(0, len(word), max_chars):
-                pieces.append(word[i : i + max_chars])
+            packed.extend(on_oversized(unit))
             continue
-        candidate = f"{current} {word}".strip() if current else word
+
+        candidate = f"{current} {unit}" if current else unit
         if len(candidate) <= max_chars:
             current = candidate
         else:
             if current:
-                pieces.append(current)
-            current = word
+                packed.append(current)
+            current = unit
+
     if current:
-        pieces.append(current)
-    return pieces
+        packed.append(current)
+    return packed
+
+
+def _hard_split(word: str, max_chars: int) -> list[str]:
+    return [word[i : i + max_chars] for i in range(0, len(word), max_chars)]
 
 
 def chunk_transcript(text: str, max_chars: int = 6000) -> list[str]:
@@ -218,29 +233,15 @@ def chunk_transcript(text: str, max_chars: int = 6000) -> list[str]:
         return [cleaned]
 
     sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(cleaned) if s.strip()]
-    chunks: list[str] = []
-    current = ""
-
-    for sentence in sentences:
-        if len(sentence) > max_chars:
-            if current:
-                chunks.append(current)
-                current = ""
-            chunks.extend(_split_long_unit(sentence, max_chars))
-            continue
-
-        candidate = f"{current} {sentence}".strip() if current else sentence
-        if len(candidate) <= max_chars:
-            current = candidate
-        else:
-            if current:
-                chunks.append(current)
-            current = sentence
-
-    if current:
-        chunks.append(current)
-
-    return chunks
+    return _pack_units(
+        sentences,
+        max_chars,
+        on_oversized=lambda sentence: _pack_units(
+            sentence.split(),
+            max_chars,
+            on_oversized=lambda word: _hard_split(word, max_chars),
+        ),
+    )
 
 
 def load_source_video(

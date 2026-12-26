@@ -4,17 +4,38 @@ from __future__ import annotations
 
 import re
 
-_CODE_FENCE_RE = re.compile(r"```[A-Za-z0-9_+-]*\s*")
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-_INLINE_CODE_RE = re.compile(r"`([^`]*)`")
+# Line-anchored code fences only (so inline ```MCP``` keeps MCP intact)
+_FENCED_BLOCK_LINE_RE = re.compile(r"^\s*```[A-Za-z0-9_+-]*\s*$", re.MULTILINE)
+_INLINE_TRIPLE_BACKTICK_RE = re.compile(r"```([^`\n]+)```")
+_INLINE_CODE_RE = re.compile(r"`([^`\n]*)`")
+
+# Markdown images & links (handles one level of balanced parentheses in URLs like RAG_(AI))
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\((?:[^()\s]+|\([^)]*\))*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:[^()\s]+|\([^)]*\))*\)")
+
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+", re.MULTILINE)
 _BLOCKQUOTE_RE = re.compile(r"^\s*>\s?", re.MULTILINE)
 _BULLET_RE = re.compile(r"^\s*(?:[-*+•▪◦]+)\s+", re.MULTILINE)
 _HORIZONTAL_RULE_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$", re.MULTILINE)
-_BOLD_UNDERSCORE_RE = re.compile(r"(?<!\w)__(.+?)__(?!\w)")
-_ITALIC_UNDERSCORE_RE = re.compile(r"(?<!\w)_([^_\n]+)_(?!\w)")
-_HYPHEN_SEPARATOR_RE = re.compile(r"\s+-\s+")
+_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$", re.MULTILINE)
+
+# Bold/italic underscore markers that NEVER touch Python dunders (__init__) or internal snake_case
+# Match __text__ only when inner text contains spaces or non-ASCII (not a single ASCII identifier like __init__)
+_BOLD_UNDERSCORE_RE = re.compile(r"(?<!\w)__(?![A-Za-z0-9]+__(?!\w))([^_\n]+(?:_[^_\n]+)*)__(?!\w)")
+# Match _text_ when bounded by non-word boundaries, allowing internal single underscores like _fine_tuning_job_
+_ITALIC_UNDERSCORE_RE = re.compile(r"(?<!\w)_([^_\s\n](?:[^\n]*?[^_\s\n])?)_(?!\w)")
+
+_HYPHEN_SEPARATOR_RE = re.compile(r"\s+-{1,2}\s+")
 _FORBIDDEN_CHARS_RE = re.compile(r"[*#`~>]")
+
+
+def _clean_table_row(line: str) -> str:
+    stripped = line.strip()
+    if "|" not in stripped:
+        return line
+    cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+    cells = [cell for cell in cells if cell]
+    return "، ".join(cells)
 
 
 def sanitize_for_tts(text: str) -> str:
@@ -24,36 +45,40 @@ def sanitize_for_tts(text: str) -> str:
 
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
 
-    # Remove fenced code block delimiters and horizontal rules
-    cleaned = _CODE_FENCE_RE.sub("", cleaned)
+    # 1. Strip line-anchored fenced code delimiters and horizontal rules / table separators
+    cleaned = _FENCED_BLOCK_LINE_RE.sub("", cleaned)
     cleaned = _HORIZONTAL_RULE_RE.sub("", cleaned)
+    cleaned = _TABLE_SEPARATOR_RE.sub("", cleaned)
 
-    # Replace Markdown links [label](url) -> label
-    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
-
-    # Unwrap inline backticks while preserving the technical identifier inside
+    # 2. Unwrap inline triple/single backticks while preserving inner technical identifiers
+    cleaned = _INLINE_TRIPLE_BACKTICK_RE.sub(r"\1", cleaned)
     cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
 
-    # Strip line-leading headings, blockquotes, and bullet list symbols
+    # 3. Replace Markdown images & links (images first so '!' is consumed cleanly)
+    cleaned = _MD_IMAGE_RE.sub(r"\1", cleaned)
+    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+
+    # 4. Strip line-leading headings, blockquotes, and bullet list prefixes
     cleaned = _HEADING_RE.sub("", cleaned)
     cleaned = _BLOCKQUOTE_RE.sub("", cleaned)
     cleaned = _BULLET_RE.sub("", cleaned)
 
-    # Strip underscore emphasis without touching snake_case identifiers
+    # 5. Strip underscore bold/italic while preserving Python dunders (__init__) and snake_case
     cleaned = _BOLD_UNDERSCORE_RE.sub(r"\1", cleaned)
     cleaned = _ITALIC_UNDERSCORE_RE.sub(r"\1", cleaned)
 
-    # Replace spaced hyphen separators with natural Arabic comma pause
+    # 6. Convert spaced hyphen / double-hyphen separators into natural Arabic comma pauses
     cleaned = _HYPHEN_SEPARATOR_RE.sub("، ", cleaned)
 
-    # Remove any leftover forbidden Markdown characters
+    # 7. Strip any residual forbidden Markdown symbols and brackets
     cleaned = _FORBIDDEN_CHARS_RE.sub("", cleaned)
     cleaned = cleaned.replace("[", "").replace("]", "")
 
-    # Normalize lines and spacing while preserving clean paragraph breaks
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.split("\n")]
+    # 8. Convert remaining pipe-delimited Markdown table rows and normalize whitespace
     paragraphs: list[str] = []
-    for line in lines:
+    for raw_line in cleaned.split("\n"):
+        line = _clean_table_row(raw_line)
+        line = re.sub(r"[ \t]+", " ", line).strip()
         if line:
             paragraphs.append(line)
 

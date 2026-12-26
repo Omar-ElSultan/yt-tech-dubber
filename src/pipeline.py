@@ -5,9 +5,91 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from src.llm_router import LLMRouter
-from src.models import DubbingOutput, DubbingRequest, ProgressUpdate
+from src.models import (
+    ArabicStyle,
+    DubbingMode,
+    DubbingOutput,
+    DubbingRequest,
+    PipelineStage,
+    ProgressUpdate,
+    ProviderFailure,
+    ProviderName,
+    TranslationResult,
+)
+from src.prompts import build_synthesis_prompts, build_translation_prompts
+from src.sanitizer import sanitize_for_tts
 from src.transcript import chunk_transcript, load_source_video
 from src.tts import save_dubbing_output
+
+
+def translate_chunks(
+    router: LLMRouter,
+    chunks: list[str],
+    mode: DubbingMode,
+    style: ArabicStyle,
+    *,
+    preferred_provider: ProviderName | str = ProviderName.AUTO,
+    on_chunk_progress: Callable[[int, int, str], None] | None = None,
+    on_synthesizing_summary: Callable[[], None] | None = None,
+) -> tuple[str, tuple[str, ...], tuple[ProviderFailure, ...]]:
+    """Translate Transcript Chunks, demote failed providers within a run, stitch, and sanitize."""
+    if not chunks:
+        raise ValueError("Cannot translate an empty transcript.")
+
+    translated_chunks: list[str] = []
+    providers_used: list[str] = []
+    all_failures: list[ProviderFailure] = []
+    seen_failure_keys: set[tuple[str, str]] = set()
+    demoted: list[str] = []
+
+    def _record_result(result: TranslationResult) -> None:
+        if result.provider not in providers_used:
+            providers_used.append(result.provider)
+        for failure in result.failures:
+            key = (failure.provider, failure.error)
+            if key not in seen_failure_keys:
+                seen_failure_keys.add(key)
+                all_failures.append(failure)
+            if failure.provider not in demoted:
+                demoted.append(failure.provider)
+
+    total = len(chunks)
+    for idx, chunk in enumerate(chunks, start=1):
+        sys_prompt, usr_prompt = build_translation_prompts(
+            chunk=chunk,
+            mode=mode,
+            style=style,
+            chunk_index=idx,
+            total_chunks=total,
+        )
+        result = router.generate(
+            sys_prompt,
+            usr_prompt,
+            preferred_provider=preferred_provider,
+            demoted_providers=demoted,
+        )
+        translated_chunks.append(result.text)
+        _record_result(result)
+        if on_chunk_progress is not None:
+            on_chunk_progress(idx, total, result.provider)
+
+    if mode == DubbingMode.SUMMARY and len(translated_chunks) > 1:
+        if on_synthesizing_summary is not None:
+            on_synthesizing_summary()
+        synth_sys, synth_usr = build_synthesis_prompts(translated_chunks, style=style)
+        synth_result = router.generate(
+            synth_sys,
+            synth_usr,
+            preferred_provider=preferred_provider,
+            demoted_providers=demoted,
+        )
+        raw_script = synth_result.text
+        _record_result(synth_result)
+    else:
+        raw_script = "\n\n".join(text.strip() for text in translated_chunks if text.strip())
+
+    clean_script = sanitize_for_tts(raw_script)
+    return clean_script, tuple(providers_used), tuple(all_failures)
 
 
 class DubbingPipeline:
@@ -37,12 +119,12 @@ class DubbingPipeline:
         *,
         on_progress: Callable[[ProgressUpdate], None] | None = None,
     ) -> DubbingOutput:
-        def _emit(stage: str, message: str, progress: float) -> None:
+        def _emit(stage: PipelineStage, message: str, progress: float) -> None:
             if on_progress is not None:
                 on_progress(ProgressUpdate(stage=stage, message=message, progress=progress))
 
         # 1. Fetching
-        _emit("fetching", "Fetching YouTube video metadata and English transcript...", 0.08)
+        _emit(PipelineStage.FETCHING, "Fetching YouTube video metadata and English transcript...", 0.08)
         source_video = load_source_video(
             request.url,
             api_cls=self._transcript_api_cls,
@@ -50,38 +132,47 @@ class DubbingPipeline:
         )
         chunks = chunk_transcript(source_video.transcript, max_chars=request.max_chunk_chars)
         _emit(
-            "fetching",
+            PipelineStage.FETCHING,
             f"Fetched '{source_video.title}' ({len(chunks)} chunk{'s' if len(chunks) != 1 else ''}).",
             0.20,
         )
 
         # 2. Translating
         _emit(
-            "translating",
+            PipelineStage.TRANSLATING,
             f"Translating {len(chunks)} chunk(s) into {request.style.value.upper()} ({request.mode.value})...",
             0.25,
         )
         router = self._get_router()
 
         def _chunk_progress(idx: int, total: int, provider_name: str) -> None:
-            pct = 0.25 + (0.55 * (idx / max(total, 1)))
+            pct = 0.25 + (0.50 * (idx / max(total, 1)))
             _emit(
-                "translating",
+                PipelineStage.TRANSLATING,
                 f"Translated chunk {idx}/{total} via {provider_name}.",
                 pct,
             )
 
-        script_text, providers_used, failures = router.translate_chunks(
+        def _summary_synthesis_progress() -> None:
+            _emit(
+                PipelineStage.TRANSLATING,
+                "Synthesizing final cohesive Arabic Audio Summary...",
+                0.80,
+            )
+
+        script_text, providers_used, failures = translate_chunks(
+            router=router,
             chunks=chunks,
             mode=request.mode,
             style=request.style,
             preferred_provider=request.provider,
-            on_progress=_chunk_progress,
+            on_chunk_progress=_chunk_progress,
+            on_synthesizing_summary=_summary_synthesis_progress,
         )
 
         # 3. Generating Audio
         _emit(
-            "synthesizing",
+            PipelineStage.SYNTHESIZING,
             f"Generating Arabic MP3 audio with {request.voice} ({request.rate})...",
             0.85,
         )
@@ -96,7 +187,7 @@ class DubbingPipeline:
         )
 
         _emit(
-            "done",
+            PipelineStage.DONE,
             f"Done! Saved audio & script for '{source_video.title}'.",
             1.0,
         )
