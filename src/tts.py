@@ -558,3 +558,105 @@ def list_voice_choices() -> list[tuple[str, str]]:
 def default_voice_for_env() -> str:
     """Pick Gemini Charon when GEMINI_API_KEY is configured, otherwise Edge Arabic default."""
     return DEFAULT_GEMINI_VOICE_ID if _has_gemini_api_key() else DEFAULT_EDGE_VOICE_ID
+
+
+def probe_audio_duration(
+    audio_path: Path | str,
+    *,
+    ffprobe_bin: str | None = None,
+) -> float:
+    """Return audio duration in seconds using ffprobe, WAV header, or size fallback."""
+    path = Path(audio_path)
+    if not path.exists():
+        return 0.0
+
+    if path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as wf:
+                frames = wf.getnframes()
+                rate = wf.getframerate() or GEMINI_PCM_SAMPLE_RATE
+                return round(frames / float(rate), 3)
+        except Exception:
+            pass
+
+    ffprobe = ffprobe_bin or shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            val = float(proc.stdout.strip())
+            if val > 0:
+                return round(val, 3)
+        except Exception:
+            pass
+
+    # Fallback heuristic for ~64-128kbps MP3 if ffprobe is unavailable
+    size_bytes = path.stat().st_size
+    return round(max(0.5, size_bytes / 12000.0), 3)
+
+
+def fit_audio_to_window(
+    audio_path: Path | str,
+    target_duration: float,
+    *,
+    max_speedup: float = 1.30,
+    tolerance_ratio: float = 1.06,
+    ffmpeg_bin: str | None = None,
+    ffprobe_bin: str | None = None,
+) -> float:
+    """Gently time-stretch audio with ffmpeg atempo if it significantly exceeds target_duration."""
+    path = Path(audio_path)
+    actual_duration = probe_audio_duration(path, ffprobe_bin=ffprobe_bin)
+    if actual_duration <= 0 or target_duration <= 0:
+        return actual_duration
+
+    if actual_duration <= target_duration * tolerance_ratio:
+        return actual_duration
+
+    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not ffmpeg:
+        return actual_duration
+
+    ratio = min(max_speedup, actual_duration / target_duration)
+    if ratio <= 1.02:
+        return actual_duration
+
+    tmp_path = path.with_name(f"{path.stem}.fit{path.suffix}")
+    try:
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(path),
+            "-filter:a",
+            f"atempo={ratio:.3f}",
+        ]
+        if path.suffix.lower() == ".mp3":
+            cmd.extend(["-codec:a", "libmp3lame", "-qscale:a", "2"])
+        cmd.append(str(tmp_path))
+        subprocess.run(
+            cmd,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        tmp_path.replace(path)
+        return probe_audio_duration(path, ffprobe_bin=ffprobe_bin)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        return actual_duration

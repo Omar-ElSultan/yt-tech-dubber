@@ -199,3 +199,53 @@ class DubbingOutput:
     audio_path: Path
     providers_used: tuple[str, ...]
     failures: tuple[ProviderFailure, ...] = field(default_factory=tuple)
+
+
+class SegmentStatus(str, Enum):
+    """Lifecycle status of a single real-time dubbed segment."""
+
+    PENDING = "pending"
+    PROCESSING = "processing"
+    READY = "ready"
+    ERROR = "error"
+
+
+@dataclass(frozen=True)
+class TranscriptCue:
+    """A single timestamped caption snippet returned by YouTube."""
+
+    text: str
+    start: float
+    duration: float
+
+    @property
+    def end(self) -> float:
+        return self.start + max(0.0, self.duration)
+
+
+@dataclass(frozen=True)
+class TimedSegment:
+    """A natural ~15-24s speech window grouped from consecutive TranscriptCues."""
+
+    index: int
+    start: float
+    end: float
+    text: str
+
+    @property
+    def duration(self) -> float:
+        return max(0.5, self.end - self.start)
+
+
+@dataclass(frozen=True)
+class DubbedSegment:
+    """A synthesized real-time Arabic audio segment aligned to a TimedSegment."""
+
+    index: int
+    start: float
+    end: float
+    source_text: str
+    arabic_text: str
+    audio_path: Path
+    audio_duration: float
+    provider: str

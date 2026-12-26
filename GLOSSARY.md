@@ -43,3 +43,11 @@ _Avoid_: Speaker, narrator
 **Dubbing Output**:
 The paired `.txt` **Dubbing Script** and `.mp3` audio recording saved under `outputs/` and named cleanly from the **Source Video** title and ID.
 _Avoid_: Export, bundle, result files
+
+**Timed Segment**:
+A natural 14–24 second timestamped speech window (`start`, `end`, `text`) grouped from consecutive YouTube transcript cues for real-time synced playback.
+_Avoid_: Cue cluster, audio slice
+
+**Live Dubbing Session**:
+A stateful real-time dubbing session for a **Source Video** that maintains a rolling priority prefetch buffer and persistent disk cache of time-aligned Arabic audio segments shared by the Local Live Synced Player and Chrome Extension.
+_Avoid_: Stream job, live pipeline

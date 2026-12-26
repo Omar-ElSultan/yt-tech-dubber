@@ -8,7 +8,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import Request, urlopen
 
-from src.models import SourceVideo
+from src.models import SourceVideo, TimedSegment, TranscriptCue
 
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _YOUTUBE_HOSTS = {
@@ -98,15 +98,40 @@ def _extract_snippet_text(snippet: Any) -> str:
     return str(getattr(snippet, "text", ""))
 
 
+def _extract_snippet_float(snippet: Any, field_name: str, default: float = 0.0) -> float:
+    raw = snippet.get(field_name, default) if isinstance(snippet, dict) else getattr(snippet, field_name, default)
+    try:
+        val = float(raw)
+        return val if val >= 0.0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _clean_cue_text(raw_text: str) -> str:
+    cleaned = _NOISE_CUE_RE.sub(" ", raw_text or "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _normalize_transcript_snippets(snippets: Iterable[Any]) -> str:
     parts: list[str] = []
     for snippet in snippets:
-        raw_text = _extract_snippet_text(snippet)
-        cleaned = _NOISE_CUE_RE.sub(" ", raw_text)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        cleaned = _clean_cue_text(_extract_snippet_text(snippet))
         if cleaned:
             parts.append(cleaned)
     return re.sub(r"\s+", " ", " ".join(parts)).strip()
+
+
+def _normalize_transcript_cues(snippets: Iterable[Any]) -> list[TranscriptCue]:
+    cues: list[TranscriptCue] = []
+    for snippet in snippets:
+        cleaned = _clean_cue_text(_extract_snippet_text(snippet))
+        if not cleaned:
+            continue
+        start = _extract_snippet_float(snippet, "start", 0.0)
+        duration = _extract_snippet_float(snippet, "duration", 0.0)
+        cues.append(TranscriptCue(text=cleaned, start=start, duration=duration))
+    cues.sort(key=lambda c: c.start)
+    return cues
 
 
 def _find_any_english_track(transcript_list: Any) -> Iterable[Any] | None:
@@ -242,6 +267,125 @@ def chunk_transcript(text: str, max_chars: int = 6000) -> list[str]:
             on_oversized=lambda word: _hard_split(word, max_chars),
         ),
     )
+
+
+def fetch_transcript_cues(
+    video_id: str,
+    *,
+    languages: tuple[str, ...] = DEFAULT_ENGLISH_LANGUAGES,
+    api_cls: Any = None,
+) -> list[TranscriptCue]:
+    """Fetch timestamped English TranscriptCues for real-time synced dubbing."""
+    if api_cls is None:
+        from youtube_transcript_api import YouTubeTranscriptApi
+
+        api_cls = YouTubeTranscriptApi
+
+    try:
+        snippets = _fetch_raw_snippets(video_id, languages, api_cls)
+    except TranscriptExtractionError:
+        raise
+    except Exception as exc:
+        raise TranscriptExtractionError(
+            f"Failed to fetch English transcript for video '{video_id}': {exc}"
+        ) from exc
+
+    cues = _normalize_transcript_cues(snippets)
+    if not cues:
+        raise TranscriptExtractionError(f"English transcript for video '{video_id}' is empty.")
+    return cues
+
+
+def group_cues_into_segments(
+    cues: list[TranscriptCue],
+    *,
+    min_window_sec: float = 14.0,
+    max_window_sec: float = 24.0,
+    max_chars: int = 550,
+    silence_gap_sec: float = 2.5,
+) -> list[TimedSegment]:
+    """Group timestamped TranscriptCues into natural ~14-24s speech windows for live dubbing."""
+    if not cues:
+        return []
+    if min_window_sec <= 0 or max_window_sec < min_window_sec:
+        raise ValueError("Window bounds must satisfy 0 < min_window_sec <= max_window_sec.")
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive.")
+
+    ordered = sorted(cues, key=lambda c: c.start)
+    raw_groups: list[tuple[float, float, list[str]]] = []
+
+    buf_texts: list[str] = []
+    buf_chars = 0
+    win_start = ordered[0].start
+    win_end = ordered[0].end if ordered[0].end > ordered[0].start else ordered[0].start + 2.0
+
+    def _flush() -> None:
+        nonlocal buf_texts, buf_chars
+        if buf_texts:
+            merged = re.sub(r"\s+", " ", " ".join(buf_texts)).strip()
+            if merged:
+                raw_groups.append((win_start, max(win_end, win_start + 1.0), [merged]))
+            buf_texts = []
+            buf_chars = 0
+
+    for idx, cue in enumerate(ordered):
+        cue_end = cue.end if cue.end > cue.start else cue.start + max(1.5, len(cue.text) / 14.0)
+
+        if not buf_texts:
+            win_start = cue.start
+            win_end = cue_end
+            buf_texts = [cue.text]
+            buf_chars = len(cue.text)
+        else:
+            gap = cue.start - win_end
+            projected_span = cue_end - win_start
+            projected_chars = buf_chars + 1 + len(cue.text)
+            prev_ended_sentence = bool(re.search(r"[.!?]$", buf_texts[-1]))
+            current_span = win_end - win_start
+
+            should_split_before = (
+                (gap >= silence_gap_sec and current_span >= 4.0)
+                or projected_span > max_window_sec
+                or projected_chars > max_chars
+                or (prev_ended_sentence and current_span >= min_window_sec)
+            )
+            if should_split_before:
+                _flush()
+                win_start = cue.start
+                win_end = cue_end
+                buf_texts = [cue.text]
+                buf_chars = len(cue.text)
+            else:
+                buf_texts.append(cue.text)
+                buf_chars = projected_chars
+                win_end = max(win_end, cue_end)
+
+        # If this cue ends a sentence and we've already reached min_window_sec, flush cleanly
+        if idx + 1 < len(ordered):
+            cur_span = win_end - win_start
+            if cur_span >= min_window_sec and re.search(r"[.!?]$", cue.text):
+                _flush()
+
+    _flush()
+
+    # Ensure strictly monotonic non-overlapping segment boundaries
+    segments: list[TimedSegment] = []
+    for i, (start, end, texts) in enumerate(raw_groups):
+        if i + 1 < len(raw_groups):
+            next_start = raw_groups[i + 1][0]
+            if next_start > start:
+                end = min(end, next_start)
+        end = max(end, start + 0.5)
+        segments.append(
+            TimedSegment(
+                index=i,
+                start=round(start, 3),
+                end=round(end, 3),
+                text=texts[0],
+            )
+        )
+    return segments
 
 
 def load_source_video(

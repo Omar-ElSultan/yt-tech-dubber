@@ -103,3 +103,45 @@ def build_synthesis_prompts(
         f"{joined}"
     )
     return system_prompt, user_prompt
+
+
+def build_live_segment_prompts(
+    segment_text: str,
+    style: ArabicStyle,
+    *,
+    duration_sec: float,
+    previous_context: str = "",
+) -> tuple[str, str]:
+    """Return (system_prompt, user_prompt) for a short, time-aligned live YouTube dubbing segment."""
+    approx_words = max(12, int(round(duration_sec * 2.4)))
+    pacing_rule = (
+        "MODE: Real-Time Synced YouTube Voice-Over Segment.\n"
+        f"This segment corresponds to roughly {duration_sec:.1f} seconds of live video playback "
+        f"(aim for roughly {approx_words} spoken words, natural and concise so it fits cleanly inside the video window without trailing over the next segment).\n"
+        "- Do NOT add greetings, intros, or wrap-ups unless the speaker actually says them in this exact snippet.\n"
+        "- Preserve every technical detail and keep ALL English technical/AI/product terms VERBATIM in English Latin letters.\n"
+        "- Output PLAIN TEXT ONLY ready to be spoken aloud immediately."
+    )
+
+    system_prompt = "\n\n".join(
+        [
+            _SHARED_RULES,
+            _STYLE_INSTRUCTIONS[style],
+            pacing_rule,
+        ]
+    )
+
+    context_block = ""
+    if previous_context.strip():
+        context_block = (
+            "Brief context from the immediately preceding seconds (for pronoun/topic continuity ONLY — DO NOT re-translate this context):\n"
+            f"{previous_context.strip()[-260:]}\n\n"
+        )
+
+    user_prompt = (
+        f"{context_block}"
+        "Translate ONLY the following live English segment into natural spoken Arabic "
+        "(keeping ALL English technical terms in English Latin letters, plain text only):\n\n"
+        f"{segment_text.strip()}"
+    )
+    return system_prompt, user_prompt
