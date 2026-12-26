@@ -20,7 +20,7 @@ RELEASE_ZIP_PATH = DIST_ROOT / f"{APP_NAME}-v{APP_VERSION}-win64.zip"
 ICON_PATH = REPO_ROOT / "assets" / "app_icon.ico"
 
 MIN_REAL_FFMPEG_BYTES = 5 * 1024 * 1024  # Avoid copying 392 KB Chocolatey shims
-FORBIDDEN_SECRET_PREFIXES = ("AQ.Ab8", "sk-or-v1-", "nvapi-", "fai_")
+FORBIDDEN_SECRET_PREFIXES = ("AQ.Ab8", "AIza", "gsk_", "sk-proj-", "sk-or-v1-", "nvapi-", "fai_")
 
 EXCLUDED_MODULES = (
     "gradio",

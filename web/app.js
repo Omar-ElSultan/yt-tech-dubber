@@ -55,7 +55,19 @@
     depsPollTimer: null,
     depsRunning: false,
     settingsInitialized: false,
+    toastTimer: null,
   };
+
+  function showToast(kind, text) {
+    const el = $("app-toast");
+    if (!el || !text) return;
+    clearTimeout(state.toastTimer);
+    el.className = `app-toast ${kind || ""}`;
+    el.textContent = text;
+    state.toastTimer = setTimeout(() => {
+      el.classList.add("hidden");
+    }, 4200);
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -251,6 +263,10 @@
       if (!res.ok) return;
       const data = await res.json();
       const keys = data.keys || {};
+      const encBadge = $("keys-enc-badge");
+      if (encBadge && data.encryption_backend) {
+        encBadge.textContent = `مشفّر (${data.encryption_backend})`;
+      }
       for (const [envName] of KEY_INPUT_MAP) {
         const badge = $(`key-status-${envName}`);
         if (!badge) continue;
@@ -1471,10 +1487,20 @@
         body: JSON.stringify(filename ? { filename } : { open_folder: true }),
       });
       if (!res.ok) {
-        setDownloadFeedback("err", "تعذّر فتح موقع الملف.");
+        let msg = "تعذّر فتح موقع الملف.";
+        try {
+          const data = await res.json();
+          if (data && data.detail) msg = data.detail;
+        } catch {
+          // Keep default message
+        }
+        showToast("err", msg);
+        setDownloadFeedback("err", msg);
       }
     } catch {
-      setDownloadFeedback("err", "تعذّر الاتصال بالخادم لفتح المجلد.");
+      const msg = "تعذّر الاتصال بالخادم لفتح المجلد.";
+      showToast("err", msg);
+      setDownloadFeedback("err", msg);
     }
   }
 
@@ -1558,12 +1584,49 @@
     });
     $("check-deps-btn").addEventListener("click", () => startDependencyInstall());
     $("open-ext-folder-btn").addEventListener("click", async () => {
-      const res = await fetch("/api/system/open-extension-folder", { method: "POST" });
-      if (!res.ok && $("deps-drawer-feedback")) {
-        $("deps-drawer-feedback").className = "inline-feedback err";
-        $("deps-drawer-feedback").textContent = "تعذّر فتح مجلد إضافة Chrome.";
+      try {
+        const res = await fetch("/api/system/open-extension-folder", { method: "POST" });
+        if (!res.ok) {
+          let msg = "تعذّر فتح مجلد إضافة Chrome.";
+          try {
+            const data = await res.json();
+            if (data && data.detail) msg = data.detail;
+          } catch {
+            // Keep default message
+          }
+          showToast("err", msg);
+          if ($("deps-drawer-feedback")) {
+            $("deps-drawer-feedback").className = "inline-feedback err";
+            $("deps-drawer-feedback").textContent = msg;
+          }
+        }
+      } catch {
+        showToast("err", "تعذّر الاتصال بالخادم لفتح مجلد إضافة Chrome.");
       }
     });
+    if ($("open-logs-folder-btn")) {
+      $("open-logs-folder-btn").addEventListener("click", async () => {
+        try {
+          const res = await fetch("/api/system/open-logs-folder", { method: "POST" });
+          if (!res.ok) {
+            let msg = "تعذّر فتح مجلد سجل المشاكل واللوجز.";
+            try {
+              const data = await res.json();
+              if (data && data.detail) msg = data.detail;
+            } catch {
+              // Keep default message
+            }
+            showToast("err", msg);
+            if ($("deps-drawer-feedback")) {
+              $("deps-drawer-feedback").className = "inline-feedback err";
+              $("deps-drawer-feedback").textContent = msg;
+            }
+          }
+        } catch {
+          showToast("err", "تعذّر الاتصال بالخادم لفتح مجلد السجلات.");
+        }
+      });
+    }
 
     for (const id of ["style-select", "tts-engine-select", "voice-select", "provider-select", "rate-select"]) {
       $(id).addEventListener("change", saveStoredSettings);

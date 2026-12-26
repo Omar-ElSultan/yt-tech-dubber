@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
+from src.diagnostics import log_event, log_issue
 from src.downloader import DownloadCancelledError, download_source_video
 from src.merger import (
     MergeCancelledError,
@@ -45,6 +46,30 @@ _MAX_RETAINED_JOBS = 100
 
 class JobCancelledError(RuntimeError):
     """Internal signal raised when a running Download Merge Job is cancelled."""
+
+
+class _CompositeCancelEvent:
+    """Thread-safe cancellation view triggered when either parent or peer branch cancels."""
+
+    def __init__(self, primary: threading.Event, peer: threading.Event) -> None:
+        self._primary = primary
+        self._peer = peer
+
+    def is_set(self) -> bool:
+        return self._primary.is_set() or self._peer.is_set()
+
+    def set(self) -> None:
+        self._peer.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        deadline = None if timeout is None else (time.monotonic() + timeout)
+        while not self.is_set():
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        return True
 
 
 def _library_stream_url(filename: str) -> str:
@@ -249,9 +274,14 @@ class DownloadJobManager:
         *,
         progress_start: float,
         progress_end: float,
+        on_progress: Callable[[float, str], None] | None = None,
+        cancel_check: Callable[[], None] | None = None,
+        cancel_event: Any = None,
     ) -> tuple[str, list[DubbedSegment], float]:
         req = record.request
-        self._check_cancel(record)
+        check = cancel_check or (lambda: self._check_cancel(record))
+        wait_cancel = cancel_event if cancel_event is not None else record.cancel_event
+        check()
         session = self._session_manager.create_or_get_session(
             url=req.url,
             provider=req.provider,
@@ -269,27 +299,41 @@ class DownloadJobManager:
         dubbed_segments: list[DubbedSegment] = []
         span = max(0.05, progress_end - progress_start)
         for idx in range(total):
-            self._check_cancel(record)
-            lookahead = 0 if record.cancel_event.is_set() else 2
+            check()
+            lookahead = 0 if wait_cancel.is_set() else 2
             try:
-                dubbed = session.get_segment(idx, timeout=180.0, lookahead=lookahead)
+                dubbed = session.get_segment(
+                    idx, timeout=180.0, lookahead=lookahead, cancel_event=wait_cancel
+                )
+            except InterruptedError:
+                check()
+                raise JobCancelledError("تم إلغاء المهمة.")
             except Exception:
-                self._check_cancel(record)
+                check()
                 # One outer retry in case a transient TTS/network drop occurred
                 for _ in range(10):
-                    if record.cancel_event.is_set():
-                        self._check_cancel(record)
+                    check()
                     time.sleep(0.2)
-                dubbed = session.get_segment(idx, timeout=180.0, lookahead=lookahead)
-            self._check_cancel(record)
+                try:
+                    dubbed = session.get_segment(
+                        idx, timeout=180.0, lookahead=lookahead, cancel_event=wait_cancel
+                    )
+                except InterruptedError:
+                    check()
+                    raise JobCancelledError("تم إلغاء المهمة.")
+            check()
             dubbed_segments.append(dubbed)
-            frac = progress_start + span * ((idx + 1) / float(total))
-            self._update(
-                record,
-                stage=JobStage.DUBBING,
-                progress=frac,
-                message=f"دبلجة المقطع {idx + 1} من {total}",
-            )
+            frac_local = (idx + 1) / float(total)
+            msg = f"دبلجة المقطع {idx + 1} من {total}"
+            if on_progress is not None:
+                on_progress(frac_local, msg)
+            else:
+                self._update(
+                    record,
+                    stage=JobStage.DUBBING,
+                    progress=progress_start + span * frac_local,
+                    message=msg,
+                )
         return session.title, dubbed_segments, session.total_duration
 
     def _run_job(self, record: _JobRecord) -> None:
@@ -299,6 +343,19 @@ class DownloadJobManager:
         temp_dir = output_dir / "_tmp" / record.job_id
         temp_dir.mkdir(parents=True, exist_ok=True)
         reserved_final: Path | None = None
+        dl_thread_ref: threading.Thread | None = None
+        started_at = time.monotonic()
+
+        log_event(
+            "jobs",
+            f"Starting job {record.job_id} ({record.video_id})",
+            extra={
+                "kind": req.export_kind.value,
+                "height": req.quality_height,
+                "format": req.output_format.value,
+                "mix": req.audio_mix_mode.value,
+            },
+        )
 
         try:
             self._check_cancel(record)
@@ -311,12 +368,37 @@ class DownloadJobManager:
 
             source_video_path: Path | None = None
             source_duration = 0.0
+            audio_needed = (
+                req.export_kind == ExportKind.VIDEO_ONLY
+                or (
+                    req.audio_mix_mode != AudioMixMode.REPLACE
+                    and not (
+                        req.audio_mix_mode == AudioMixMode.VOICEOVER_DUCK
+                        and int(req.duck_volume_pct) == 0
+                    )
+                )
+            )
 
-            if req.export_kind in (ExportKind.VIDEO_DUBBED, ExportKind.VIDEO_ONLY):
+            def _invoke_download(
+                on_dl_cb: Callable[[float, str], None],
+                dl_cancel: Any,
+            ) -> Path:
+                kwargs: dict[str, Any] = {
+                    "quality_height": req.quality_height,
+                    "output_format": req.output_format,
+                    "dest_dir": temp_dir,
+                    "on_progress": on_dl_cb,
+                    "cancel_event": dl_cancel,
+                }
+                if self._download_fn is download_source_video:
+                    kwargs["audio_needed"] = audio_needed
+                return self._download_fn(req.url, **kwargs)
+
+            if req.export_kind == ExportKind.VIDEO_ONLY:
                 dl_start = 0.05
-                dl_end = 0.90 if req.export_kind == ExportKind.VIDEO_ONLY else 0.35
+                dl_end = 0.90
 
-                def _on_dl(frac: float, msg: str) -> None:
+                def _on_dl_only(frac: float, msg: str) -> None:
                     self._update(
                         record,
                         stage=JobStage.DOWNLOADING,
@@ -325,14 +407,7 @@ class DownloadJobManager:
                     )
 
                 self._update(record, stage=JobStage.DOWNLOADING, progress=dl_start, message="بدء تحميل الفيديو")
-                source_video_path = self._download_fn(
-                    req.url,
-                    quality_height=req.quality_height,
-                    output_format=req.output_format,
-                    dest_dir=temp_dir,
-                    on_progress=_on_dl,
-                    cancel_event=record.cancel_event,
-                )
+                source_video_path = _invoke_download(_on_dl_only, record.cancel_event)
                 self._check_cancel(record)
                 try:
                     media_info = self._probe_media_fn(source_video_path)
@@ -340,8 +415,6 @@ class DownloadJobManager:
                 except Exception:
                     source_duration = 0.0
 
-            if req.export_kind == ExportKind.VIDEO_ONLY:
-                assert source_video_path is not None
                 base_stem = _build_export_stem(resolved_title, record.video_id, req)
                 final_path = self._reserve_unique_stem(output_dir, base_stem, req.output_format.value, record.job_id)
                 reserved_final = final_path
@@ -360,18 +433,124 @@ class DownloadJobManager:
                     script_path=None,
                     duration=source_duration or None,
                 )
+                log_event(
+                    "jobs",
+                    f"Completed job {record.job_id}",
+                    extra={"elapsed_s": round(time.monotonic() - started_at, 2), "file": final_path.name},
+                )
                 return
 
-            dub_start = 0.36 if req.export_kind == ExportKind.VIDEO_DUBBED else 0.08
-            dub_end = 0.82 if req.export_kind == ExportKind.VIDEO_DUBBED else 0.86
-            self._update(record, stage=JobStage.DUBBING, progress=dub_start, message="تجهيز المقاطع العربية")
-            session_title, dubbed_segments, segments_duration = self._dub_all_segments(
-                record,
-                progress_start=dub_start,
-                progress_end=dub_end,
-            )
-            if session_title:
-                resolved_title = session_title
+            if req.export_kind == ExportKind.VIDEO_DUBBED:
+                # Run video download and Arabic dubbing in parallel to cut total wait time sharply
+                peer_cancel = threading.Event()
+                composite_cancel = _CompositeCancelEvent(record.cancel_event, peer_cancel)
+                prog_lock = threading.Lock()
+                prog_state: dict[str, Any] = {
+                    "dl": 0.0,
+                    "dub": 0.0,
+                    "dl_msg": "بدء تحميل الفيديو",
+                    "dub_msg": "تجهيز المقاطع العربية",
+                }
+                dl_result: dict[str, Any] = {"path": None, "duration": 0.0, "error": None}
+
+                def _emit_combined() -> None:
+                    with prog_lock:
+                        combined = 0.05 + (0.30 * prog_state["dl"]) + (0.50 * prog_state["dub"])
+                        stage = JobStage.DUBBING if prog_state["dl"] >= 1.0 else JobStage.DOWNLOADING
+                        msg = f"{prog_state['dl_msg']} | {prog_state['dub_msg']}"
+                    self._update(record, stage=stage, progress=combined, message=msg)
+
+                def _on_dl_par(frac: float, msg: str) -> None:
+                    with prog_lock:
+                        prog_state["dl"] = max(prog_state["dl"], max(0.0, min(1.0, frac)))
+                        prog_state["dl_msg"] = msg
+                    _emit_combined()
+
+                def _on_dub_par(frac: float, msg: str) -> None:
+                    with prog_lock:
+                        prog_state["dub"] = max(prog_state["dub"], max(0.0, min(1.0, frac)))
+                        prog_state["dub_msg"] = msg
+                    _emit_combined()
+
+                def _download_worker() -> None:
+                    try:
+                        path = _invoke_download(_on_dl_par, composite_cancel)
+                        dur = 0.0
+                        try:
+                            media_info = self._probe_media_fn(path)
+                            dur = float(media_info.get("duration") or 0.0)
+                        except Exception:
+                            dur = 0.0
+                        dl_result["path"] = path
+                        dl_result["duration"] = dur
+                    except BaseException as exc:
+                        dl_result["error"] = exc
+                        peer_cancel.set()
+
+                def _check_par_cancel() -> None:
+                    if record.cancel_event.is_set():
+                        raise JobCancelledError("تم إلغاء المهمة.")
+                    if peer_cancel.is_set() and dl_result["error"] is not None:
+                        raise dl_result["error"]
+
+                _emit_combined()
+                dl_thread = threading.Thread(
+                    target=_download_worker,
+                    name=f"dl-par-{record.video_id}-{record.job_id[:6]}",
+                    daemon=True,
+                )
+                dl_thread_ref = dl_thread
+                dl_thread.start()
+                dub_error: BaseException | None = None
+                session_title = ""
+                dubbed_segments: list[DubbedSegment] = []
+                segments_duration = 0.0
+                try:
+                    session_title, dubbed_segments, segments_duration = self._dub_all_segments(
+                        record,
+                        progress_start=0.05,
+                        progress_end=0.85,
+                        on_progress=_on_dub_par,
+                        cancel_check=_check_par_cancel,
+                        cancel_event=composite_cancel,
+                    )
+                except BaseException as exc:
+                    dub_error = exc
+                    peer_cancel.set()
+                finally:
+                    if dub_error is None:
+                        # Dubbing finished cleanly; keep waiting for download until done or cancelled.
+                        while dl_thread.is_alive():
+                            if record.cancel_event.is_set():
+                                peer_cancel.set()
+                                break
+                            dl_thread.join(timeout=0.15)
+                    if dl_thread.is_alive():
+                        peer_cancel.set()
+                        dl_thread.join(timeout=30.0)
+
+                if dub_error is not None:
+                    raise dub_error
+                self._check_cancel(record)
+                if dl_result["error"] is not None:
+                    raise dl_result["error"]
+                source_video_path = dl_result["path"]
+                source_duration = float(dl_result["duration"] or 0.0)
+                if source_video_path is None:
+                    raise RuntimeError("تعذّر الحصول على ملف الفيديو المحمّل.")
+                if session_title:
+                    resolved_title = session_title
+            else:
+                dub_start = 0.08
+                dub_end = 0.86
+                self._update(record, stage=JobStage.DUBBING, progress=dub_start, message="تجهيز المقاطع العربية")
+                session_title, dubbed_segments, segments_duration = self._dub_all_segments(
+                    record,
+                    progress_start=dub_start,
+                    progress_end=dub_end,
+                )
+                if session_title:
+                    resolved_title = session_title
 
             self._check_cancel(record)
             base_stem = _build_export_stem(resolved_title, record.video_id, req)
@@ -446,13 +625,26 @@ class DownloadJobManager:
                 script_path=final_script_path,
                 duration=final_duration or None,
             )
+            log_event(
+                "jobs",
+                f"Completed job {record.job_id}",
+                extra={"elapsed_s": round(time.monotonic() - started_at, 2), "file": final_path.name},
+            )
         except (JobCancelledError, DownloadCancelledError, MergeCancelledError):
+            log_event("jobs", f"Cancelled job {record.job_id}", level="WARNING")
             with self._lock:
                 record.stage = JobStage.CANCELLED
                 record.message = "تم إلغاء المهمة"
                 record.error = None
                 record.updated_at = time.time()
         except Exception as exc:
+            err_msg = str(exc) or type(exc).__name__
+            log_issue(
+                "jobs",
+                f"Job {record.job_id} ({record.video_id}) failed: {err_msg}",
+                exc=exc,
+                context={"video_id": record.video_id, "kind": req.export_kind.value, "height": req.quality_height},
+            )
             with self._lock:
                 if record.cancel_event.is_set() or record.stage == JobStage.CANCELLED:
                     record.stage = JobStage.CANCELLED
@@ -460,12 +652,13 @@ class DownloadJobManager:
                     record.error = None
                 else:
                     record.stage = JobStage.ERROR
-                    record.error = str(exc) or type(exc).__name__
+                    record.error = err_msg
                     record.message = f"فشلت المهمة: {record.error}"
                 record.updated_at = time.time()
         finally:
             self._release_reserved_stem(reserved_final)
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            if dl_thread_ref is None or not dl_thread_ref.is_alive():
+                shutil.rmtree(temp_dir, ignore_errors=True)
 
     def _finalize_done(
         self,

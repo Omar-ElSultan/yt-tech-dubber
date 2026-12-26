@@ -7,16 +7,20 @@ import itertools
 import json
 import queue
 import threading
+import time
 import uuid
+from concurrent.futures import CancelledError as FutureCancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from src.diagnostics import log_event, log_issue
 from src.llm_router import LLMRouter
 from src.models import (
     ArabicStyle,
     DEFAULT_SPEECH_RATE,
     DubbedSegment,
+    ProviderFailure,
     ProviderName,
     SegmentStatus,
     TTSEngine,
@@ -94,6 +98,18 @@ class LiveDubbingSession:
 
         self._lock = threading.Lock()
         self._demoted_providers: list[str] = []
+        self._locked_tts_engine: TTSEngine | None = None
+        self._locked_voice: str | None = None
+        self._locked_gemini_model: str | None = None
+        self._load_voice_lock()
+        self._llm_pool = ThreadPoolExecutor(
+            max_workers=3,
+            thread_name_prefix=f"live-llm-{video_id[:6]}",
+        )
+        self._translation_futures: dict[
+            int, Future[tuple[str, str, tuple[ProviderFailure, ...]]]
+        ] = {}
+        self._llm_primed = False
         self._slots: dict[int, _SegmentSlot] = {}
         for seg in segments:
             ev = threading.Event()
@@ -125,6 +141,43 @@ class LiveDubbingSession:
 
     def _meta_path(self, index: int) -> Path:
         return self.cache_dir / f"seg_{index:04d}.json"
+
+    def _voice_lock_path(self) -> Path:
+        return self.cache_dir / "voice_lock.json"
+
+    def _load_voice_lock(self) -> None:
+        lock_file = self._voice_lock_path()
+        if not lock_file.exists():
+            return
+        try:
+            data = json.loads(lock_file.read_text(encoding="utf-8"))
+            eng_raw = str(data.get("engine") or "").strip().lower()
+            if eng_raw in (TTSEngine.GEMINI.value, TTSEngine.EDGE.value):
+                self._locked_tts_engine = TTSEngine(eng_raw)
+            voice_raw = str(data.get("voice") or "").strip()
+            if voice_raw:
+                self._locked_voice = voice_raw
+            model_raw = str(data.get("model") or "").strip()
+            if model_raw:
+                self._locked_gemini_model = model_raw
+        except Exception:
+            pass
+
+    def _save_voice_lock_locked(self) -> None:
+        if self._locked_tts_engine is None and not self._locked_voice:
+            return
+        try:
+            payload = {
+                "engine": self._locked_tts_engine.value if self._locked_tts_engine else "",
+                "voice": self._locked_voice or "",
+                "model": self._locked_gemini_model or "",
+            }
+            lock_file = self._voice_lock_path()
+            tmp = lock_file.with_name(f".voice_lock.{uuid.uuid4().hex}.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(lock_file)
+        except Exception:
+            pass
 
     def _audio_path(self, index: int) -> Path:
         return self.cache_dir / f"seg_{index:04d}.mp3"
@@ -174,6 +227,46 @@ class LiveDubbingSession:
                 return seg.index
         return self.segments[-1].index
 
+    def _translate_segment(
+        self, index: int
+    ) -> tuple[str, str, tuple[ProviderFailure, ...]]:
+        seg = self.segments[index]
+        with self._lock:
+            demoted_snapshot = list(self._demoted_providers)
+        prev_context = self.segments[index - 1].text if index > 0 else ""
+        sys_prompt, usr_prompt = build_live_segment_prompts(
+            segment_text=seg.text,
+            style=self.style,
+            duration_sec=seg.duration,
+            previous_context=prev_context,
+        )
+        translation = self._router.generate(
+            sys_prompt,
+            usr_prompt,
+            preferred_provider=self.provider,
+            demoted_providers=demoted_snapshot,
+        )
+        arabic_text = sanitize_for_tts(translation.text)
+        if not arabic_text:
+            raise RuntimeError(f"Empty Arabic translation returned for segment {index}.")
+        return arabic_text, translation.provider, translation.failures
+
+    def _schedule_translation_locked(self, index: int) -> None:
+        if index < 0 or index >= len(self.segments) or self._stop_event.is_set():
+            return
+        slot = self._slots[index]
+        if (
+            slot.status in (SegmentStatus.READY, SegmentStatus.PROCESSING)
+            or index in self._translation_futures
+        ):
+            return
+        try:
+            self._translation_futures[index] = self._llm_pool.submit(
+                self._translate_segment, index
+            )
+        except RuntimeError:
+            pass
+
     def _enqueue(self, index: int, priority: int) -> None:
         if index < 0 or index >= len(self.segments):
             return
@@ -186,8 +279,13 @@ class LiveDubbingSession:
                 slot.status = SegmentStatus.PENDING
                 slot.error = None
                 slot.enqueued = False
+                stale_future = self._translation_futures.pop(index, None)
+                if stale_future is not None:
+                    stale_future.cancel()
                 if slot.event is not None:
                     slot.event.clear()
+            if self._llm_primed:
+                self._schedule_translation_locked(index)
             if slot.enqueued and priority > 0:
                 return
             slot.enqueued = True
@@ -213,6 +311,7 @@ class LiveDubbingSession:
         *,
         timeout: float = 120.0,
         lookahead: int = DEFAULT_LOOKAHEAD_SEGMENTS,
+        cancel_event: Any = None,
     ) -> DubbedSegment:
         """Block until segment `index` is dubbed and cached, while prefetching ahead."""
         if index < 0 or index >= len(self.segments):
@@ -224,9 +323,12 @@ class LiveDubbingSession:
 
         slot = self._slots[index]
         assert slot.event is not None
-        finished = slot.event.wait(timeout=timeout)
-        if not finished:
-            raise TimeoutError(f"Timed out waiting for dubbed segment {index}.")
+        deadline = None if timeout is None else (time.monotonic() + timeout)
+        while not slot.event.wait(timeout=0.25):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Cancelled while waiting for dubbed segment.")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for dubbed segment {index}.")
 
         with self._lock:
             if slot.status == SegmentStatus.READY and slot.result is not None:
@@ -267,47 +369,114 @@ class LiveDubbingSession:
         }
 
     def _process_segment(self, index: int) -> None:
+        if self._stop_event.is_set():
+            return
         seg = self.segments[index]
         with self._lock:
             slot = self._slots[index]
             if slot.status == SegmentStatus.READY:
                 return
             slot.status = SegmentStatus.PROCESSING
-            demoted_snapshot = list(self._demoted_providers)
+            trans_future = self._translation_futures.pop(index, None)
+            locked_engine = self._locked_tts_engine
+            locked_voice = self._locked_voice
+            locked_model = self._locked_gemini_model
 
         try:
-            prev_context = self.segments[index - 1].text if index > 0 else ""
-            sys_prompt, usr_prompt = build_live_segment_prompts(
-                segment_text=seg.text,
-                style=self.style,
-                duration_sec=seg.duration,
-                previous_context=prev_context,
-            )
-            translation = self._router.generate(
-                sys_prompt,
-                usr_prompt,
-                preferred_provider=self.provider,
-                demoted_providers=demoted_snapshot,
-            )
-            arabic_text = sanitize_for_tts(translation.text)
-            if not arabic_text:
-                raise RuntimeError(f"Empty Arabic translation returned for segment {index}.")
+            if trans_future is not None:
+                arabic_text, provider_name, failures = trans_future.result()
+            else:
+                arabic_text, provider_name, failures = self._translate_segment(index)
 
+            if self._stop_event.is_set():
+                return
+
+            with self._lock:
+                for failure in failures:
+                    if failure.provider not in self._demoted_providers:
+                        self._demoted_providers.append(failure.provider)
+                # Once the first segment succeeds (provider demotions learned),
+                # translate the next few segments in parallel while TTS runs.
+                self._llm_primed = True
+                for ahead in range(index + 1, min(len(self.segments), index + 4)):
+                    self._schedule_translation_locked(ahead)
+
+            if locked_engine == TTSEngine.EDGE:
+                eff_engine = TTSEngine.EDGE
+                eff_voice = locked_voice or self.voice
+                eff_model = None
+            elif locked_engine == TTSEngine.GEMINI:
+                # Allow AUTO fallback ONLY if Gemini hits a fatal/quota failure,
+                # after which we permanently lock onto Edge for the rest of this video.
+                eff_engine = TTSEngine.GEMINI if self.tts_engine == TTSEngine.GEMINI else TTSEngine.AUTO
+                eff_voice = locked_voice or self.voice
+                eff_model = locked_model
+            else:
+                eff_engine = self.tts_engine
+                eff_voice = locked_voice or self.voice
+                eff_model = None
+
+            if self._stop_event.is_set():
+                return
+
+            tts_meta: dict[str, str] = {}
             target_mp3 = self._audio_path(index)
             actual_path = synthesize_speech(
                 arabic_text,
                 target_mp3,
-                voice=self.voice,
+                voice=eff_voice,
                 rate=self.rate,
-                tts_engine=self.tts_engine,
+                tts_engine=eff_engine,
                 style=self.style,
                 communicator_factory=self._communicator_factory,
                 gemini_client=self._gemini_tts_client,
+                preferred_model=eff_model,
+                result_meta=tts_meta,
             )
+
+            if self._stop_event.is_set():
+                return
+
+            winning_engine_str = (tts_meta.get("engine") or "").strip().lower()
+            winning_voice = (tts_meta.get("voice") or "").strip()
+            winning_model = (tts_meta.get("model") or "").strip()
+            with self._lock:
+                lock_changed = False
+                if winning_engine_str in (TTSEngine.GEMINI.value, TTSEngine.EDGE.value):
+                    new_engine = TTSEngine(winning_engine_str)
+                    if self._locked_tts_engine != new_engine or (
+                        winning_voice and self._locked_voice != winning_voice
+                    ):
+                        lock_changed = True
+                        log_event(
+                            "realtime_voice",
+                            f"Locked session {self.session_id} voice",
+                            extra={
+                                "video_id": self.video_id,
+                                "segment": index,
+                                "engine": new_engine.value,
+                                "voice": winning_voice or eff_voice,
+                                "prev_engine": self._locked_tts_engine.value if self._locked_tts_engine else "none",
+                                "prev_voice": self._locked_voice or "none",
+                            },
+                        )
+                    self._locked_tts_engine = new_engine
+                if winning_voice and self._locked_voice != winning_voice:
+                    self._locked_voice = winning_voice
+                    lock_changed = True
+                if winning_model and self._locked_gemini_model != winning_model:
+                    self._locked_gemini_model = winning_model
+                    lock_changed = True
+                if lock_changed:
+                    self._save_voice_lock_locked()
+
             if self._auto_fit_duration:
                 audio_duration = fit_audio_to_window(actual_path, target_duration=seg.duration)
             else:
                 audio_duration = seg.duration
+
+            if self._stop_event.is_set():
+                return
 
             dubbed = DubbedSegment(
                 index=seg.index,
@@ -317,21 +486,37 @@ class LiveDubbingSession:
                 arabic_text=arabic_text,
                 audio_path=actual_path,
                 audio_duration=audio_duration,
-                provider=translation.provider,
+                provider=provider_name,
             )
             self._save_cached_segment(dubbed)
 
             with self._lock:
-                for failure in translation.failures:
-                    if failure.provider not in self._demoted_providers:
-                        self._demoted_providers.append(failure.provider)
                 slot = self._slots[index]
                 slot.status = SegmentStatus.READY
                 slot.result = dubbed
                 slot.error = None
                 if slot.event is not None:
                     slot.event.set()
+        except FutureCancelledError:
+            with self._lock:
+                slot = self._slots[index]
+                if slot.status == SegmentStatus.PROCESSING:
+                    slot.status = SegmentStatus.PENDING
+                if slot.event is not None:
+                    slot.event.set()
         except Exception as exc:
+            if self._stop_event.is_set():
+                with self._lock:
+                    slot = self._slots[index]
+                    if slot.event is not None:
+                        slot.event.set()
+                return
+            log_issue(
+                "realtime",
+                f"Failed segment {index} for video {self.video_id}: {exc}",
+                exc=exc,
+                context={"video_id": self.video_id, "segment": index, "session_id": self.session_id},
+            )
             with self._lock:
                 slot = self._slots[index]
                 slot.status = SegmentStatus.ERROR
@@ -350,8 +535,9 @@ class LiveDubbingSession:
             self._process_segment(index)
 
     def close(self) -> None:
-        """Stop the background prefetch worker cleanly."""
+        """Stop the background prefetch worker and LLM pool cleanly."""
         self._stop_event.set()
+        self._llm_pool.shutdown(wait=False, cancel_futures=True)
         self._queue.put((-1, next(self._seq), None))
         if self._worker.is_alive():
             self._worker.join(timeout=2.0)

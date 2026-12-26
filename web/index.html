@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Omar ElSultan dubber — Live Synced Player</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2.1.1" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.1.2" />
 </head>
 <body>
   <div class="studio-shell">
@@ -17,7 +17,7 @@
           <line x1="12" y1="19" x2="12" y2="22"/>
         </svg>
         <span class="brand-name"><bdi dir="ltr">Omar ElSultan dubber</bdi></span>
-        <span class="version-tag"><bdi dir="ltr">v2.1.1</bdi></span>
+        <span class="version-tag"><bdi dir="ltr">v2.1.2</bdi></span>
       </div>
 
       <nav class="tab-switcher" role="tablist" aria-label="أقسام التطبيق">
@@ -448,7 +448,10 @@
         <div class="drawer-divider"></div>
 
         <div class="drawer-section">
-          <h3>مفاتيح الذكاء الاصطناعي</h3>
+          <div class="section-head-row">
+            <h3>مفاتيح الذكاء الاصطناعي</h3>
+            <span class="enc-badge" id="keys-enc-badge">مشفّر محلياً</span>
+          </div>
           <div class="keys-form">
             <div class="key-field">
               <label class="key-label" for="key-gemini">
@@ -518,6 +521,7 @@
           <div class="drawer-tool-actions">
             <button id="check-deps-btn" class="btn-outline" type="button">فحص وتثبيت الأدوات</button>
             <button id="open-ext-folder-btn" class="btn-ghost" type="button">مجلد إضافة Chrome</button>
+            <button id="open-logs-folder-btn" class="btn-ghost" type="button">سجل المشاكل واللوجز</button>
           </div>
           <div id="deps-drawer-feedback" class="inline-feedback" role="status"></div>
         </div>
@@ -534,9 +538,10 @@
         </div>
       </div>
     </aside>
+    <div id="app-toast" class="app-toast hidden" role="status" aria-live="polite"></div>
   </div>
 
   <script src="https://www.youtube.com/iframe_api"></script>
-  <script src="/static/app.js?v=2.1.1"></script>
+  <script src="/static/app.js?v=2.1.2"></script>
 </body>
 </html>

@@ -90,7 +90,11 @@ def test_system_keys_endpoints_mask_secrets_persist_env_and_enforce_origin(
         assert "gemini" in body["configured_providers"]
 
         env_text = env_file.read_text(encoding="utf-8")
-        assert f"GEMINI_API_KEY={secret}" in env_text
+        assert secret not in env_text
+        assert ("GEMINI_API_KEY=enc:dpapi:" in env_text) or ("GEMINI_API_KEY=enc:fernet:" in env_text)
+        assert body["keys"]["GEMINI_API_KEY"]["encrypted"] is True
+        assert body["encryption_backend"]
+        assert os.environ["GEMINI_API_KEY"] == secret
         assert "CUSTOM_KEEP=1" in env_text
         assert "# unrelated comment" in env_text
 

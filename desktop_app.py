@@ -19,19 +19,24 @@ import webbrowser
 from pathlib import Path
 
 from src.dependencies import DependencyManager, detect_webview2, scan_dependencies
-from src.paths import APP_DISPLAY_NAME, APP_SLUG, configure_bundled_binaries, get_log_file_path, is_frozen
+from src.diagnostics import log_event, log_issue, redact_secrets
+from src.paths import APP_DISPLAY_NAME, APP_SLUG, configure_bundled_binaries, get_log_file_path, get_logs_dir, is_frozen
 
 configure_bundled_binaries()
 
 
 def _ensure_stdio_streams() -> None:
-    """Redirect None stdout/stderr in PyInstaller --noconsole windowed builds to a UTF-8 log."""
+    """Redirect None stdout/stderr in PyInstaller --noconsole windowed builds to a separate log file.
+
+    Using logs/stdio.log avoids holding an open handle to logs/app.log, which would block
+    RotatingFileHandler.doRollover() with WinError 32 on Windows.
+    """
     if sys.stdout is not None and sys.stderr is not None:
         return
     try:
-        log_path = get_log_file_path()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(log_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+        stdio_path = get_logs_dir() / "stdio.log"
+        stdio_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(stdio_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
         if sys.stdout is None:
             sys.stdout = fh
         if sys.stderr is None:
@@ -183,6 +188,12 @@ def _run_smoke_test(url: str) -> int:
         assert resp.status == 200, f"/api/system/keys HTTP {resp.status}"
         keys_payload = json.loads(resp.read().decode("utf-8"))
     assert "keys" in keys_payload, "Missing keys map in /api/system/keys"
+    assert keys_payload.get("encryption_backend"), "Missing encryption_backend in /api/system/keys"
+
+    with _NO_PROXY_OPENER.open(f"{url}/api/system/logs", timeout=5.0) as resp:
+        assert resp.status == 200, f"/api/system/logs HTTP {resp.status}"
+        logs_payload = json.loads(resp.read().decode("utf-8"))
+    assert "app_log_path" in logs_payload and "issues_log_path" in logs_payload, "Bad logs payload"
 
     import webview  # noqa: F401
     from webview.platforms import edgechromium
@@ -290,6 +301,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(f"Timed out waiting for Studio server on http://{client_host}:{port}")
 
         url = f"http://{client_host}:{port}"
+        log_event(
+            "desktop",
+            f"Started {APP_DISPLAY_NAME} v{APP_VERSION}",
+            extra={"url": url, "frozen": is_frozen(), "smoke_test": args.smoke_test},
+        )
         if args.smoke_test:
             return _run_smoke_test(url)
 
@@ -321,7 +337,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as exc:
         tb = traceback.format_exc()
-        print(tb, file=sys.stderr, flush=True)
+        log_issue("desktop", f"Fatal startup error: {exc}", exc=exc)
+        print(redact_secrets(tb), file=sys.stderr, flush=True)
         if not args.smoke_test and is_frozen():
             _show_error_dialog(
                 f"Failed to start {APP_DISPLAY_NAME}:\n{exc}\n\nLog: {get_log_file_path()}"

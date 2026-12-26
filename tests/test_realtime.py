@@ -349,3 +349,125 @@ def test_chrome_extension_manifest_and_assets_are_valid() -> None:
         icon_file = ext_dir / icon_rel
         assert icon_file.exists()
         assert icon_file.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_live_session_locks_edge_voice_after_failover_and_never_flips_back(tmp_path: Path) -> None:
+    calls: list[tuple[int, str]] = []
+    call_counter = {"n": 0}
+
+    class _ThreeSegApi:
+        def fetch(self, video_id: str, languages: list[str] | None = None) -> list[Any]:
+            return [
+                TranscriptCue(text="Segment one explains AI Agents clearly.", start=0.0, duration=15.0),
+                TranscriptCue(text="Segment two covers MCP workflows.", start=15.0, duration=15.0),
+                TranscriptCue(text="Segment three deploys with Docker.", start=30.0, duration=15.0),
+            ]
+
+    def _recording_comm(text: str, voice: str, *, rate: str = "+0%"):
+        call_counter["n"] += 1
+        idx = call_counter["n"]
+        calls.append((idx, voice))
+
+        class _Comm:
+            async def stream(self):
+                # Only Shakir fails; Hamdan succeeds immediately on segment 0
+                if voice == "ar-EG-ShakirNeural":
+                    raise RuntimeError("close code 1006")
+                yield {"type": "audio", "data": b"ID3" + b"\x00" * 512}
+
+        return _Comm()
+
+    manager = LiveSessionManager(
+        router_factory=lambda: LLMRouter({"gemini": _FakeStubAdapter("gemini")}),
+        transcript_api_cls=_ThreeSegApi,
+        http_get_json=lambda _u, _t: {"title": "Voice Lock Demo"},
+        communicator_factory=_recording_comm,
+        cache_root=tmp_path / "voice_lock_cache",
+        auto_fit_duration=False,
+    )
+    try:
+        session = manager.create_or_get_session(
+            url="https://youtu.be/dQw4w9WgXcQ",
+            tts_engine=TTSEngine.EDGE,
+            voice="ar-EG-ShakirNeural",
+        )
+        assert len(session.segments) == 3
+        session.get_segment(0, timeout=15.0, lookahead=0)
+        hamdan_calls_seg0 = len([v for _, v in calls if v == "ar-AE-HamdanNeural"])
+        assert hamdan_calls_seg0 >= 1
+
+        calls.clear()
+        session.get_segment(1, timeout=15.0, lookahead=0)
+        session.get_segment(2, timeout=15.0, lookahead=0)
+        # Segments 1 & 2 MUST stay locked on Hamdan and NEVER retry Shakir
+        voices_after = [v for _, v in calls]
+        assert voices_after
+        assert all(v == "ar-AE-HamdanNeural" for v in voices_after), voices_after
+
+        # Verify voice lock persisted to disk across reload
+        lock_file = session.cache_dir / "voice_lock.json"
+        assert lock_file.exists()
+        lock_data = json.loads(lock_file.read_text(encoding="utf-8"))
+        assert lock_data["engine"] == "edge"
+        assert lock_data["voice"] == "ar-AE-HamdanNeural"
+    finally:
+        manager.close_all()
+
+
+def test_live_session_locks_onto_edge_after_gemini_fails_in_auto_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gemini_attempts: list[int] = []
+    edge_attempts: list[str] = []
+
+    class _TwoSegApi:
+        def fetch(self, video_id: str, languages: list[str] | None = None) -> list[Any]:
+            return [
+                TranscriptCue(text="First segment covers AI Agents.", start=0.0, duration=15.0),
+                TranscriptCue(text="Second segment covers MCP routing.", start=15.0, duration=15.0),
+            ]
+
+    def _fake_gemini_fail(*_args, **_kwargs):
+        gemini_attempts.append(1)
+        raise RuntimeError("429 GenerateRequestsPerDay quota exceeded")
+
+    def _fake_edge_ok(_text, output_mp3, *, voice: str, result_meta=None, **_kwargs):
+        edge_attempts.append(voice)
+        if result_meta is not None:
+            result_meta["engine"] = "edge"
+            result_meta["voice"] = voice
+        p = Path(output_mp3)
+        p.write_bytes(b"ID3" + b"\x00" * 512)
+        return p
+
+    monkeypatch.setattr("src.tts._has_gemini_api_key", lambda: True)
+    monkeypatch.setattr("src.tts.synthesize_speech_gemini", _fake_gemini_fail)
+    monkeypatch.setattr("src.tts.synthesize_speech_edge", _fake_edge_ok)
+
+    from src.tts import reset_tts_runtime_state
+
+    reset_tts_runtime_state()
+    manager = LiveSessionManager(
+        router_factory=lambda: LLMRouter({"gemini": _FakeStubAdapter("gemini")}),
+        transcript_api_cls=_TwoSegApi,
+        http_get_json=lambda _u, _t: {"title": "Gemini Fallback Lock"},
+        cache_root=tmp_path / "gem_lock_cache",
+        auto_fit_duration=False,
+    )
+    try:
+        session = manager.create_or_get_session(
+            url="https://youtu.be/dQw4w9WgXcQ",
+            tts_engine=TTSEngine.AUTO,
+            voice="Charon",
+        )
+        session.get_segment(0, timeout=15.0, lookahead=0)
+        assert len(gemini_attempts) == 1
+        # Simulate cooldown expiring between segments — session lock must STILL keep Edge!
+        reset_tts_runtime_state()
+        session.get_segment(1, timeout=15.0, lookahead=0)
+        assert len(gemini_attempts) == 1
+        assert len(edge_attempts) == 2
+        assert edge_attempts[0] == edge_attempts[1]
+    finally:
+        reset_tts_runtime_state()
+        manager.close_all()

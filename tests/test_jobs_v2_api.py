@@ -145,9 +145,9 @@ def test_v2_job_manager_and_api_end_to_end_reuses_cache_and_cleans_tmp(tmp_path:
     app = create_live_app(sess_mgr, job_manager=job_mgr, output_dir=out_dir, probe_fn=_fake_probe)
 
     with TestClient(app) as client:
-        # Health reports v2.1.1
+        # Health reports v2.1.2
         health = client.get("/api/health").json()
-        assert health["version"] == "2.1.1"
+        assert health["version"] == "2.1.2"
         assert health["name"] == "Omar ElSultan dubber"
         assert health["ffmpeg_available"] is True
 
@@ -469,7 +469,7 @@ def test_job_retry_endpoint_resumes_from_cache_and_keys_reset_sessions(
         # Unknown job retry -> 404
         assert client.post("/api/jobs/nonexistent99/retry").status_code == 404
 
-        # Saving GEMINI_API_KEY closes stale sessions and returns default_voice='Charon'
+        # Saving GEMINI_API_KEY closes stale sessions, encrypts at rest, and returns default_voice='Charon'
         key_resp = client.post(
             "/api/system/keys",
             json={"values": {"GEMINI_API_KEY": "test-dummy-value-12345"}},
@@ -477,4 +477,106 @@ def test_job_retry_endpoint_resumes_from_cache_and_keys_reset_sessions(
         assert key_resp.status_code == 200
         key_data = key_resp.json()
         assert key_data["default_voice"] == "Charon"
+        assert key_data["encryption_backend"]
+        assert key_data["keys"]["GEMINI_API_KEY"]["encrypted"] is True
+        raw_env = fake_env.read_text(encoding="utf-8")
+        assert "test-dummy-value-12345" not in raw_env
+        assert ("enc:dpapi:" in raw_env) or ("enc:fernet:" in raw_env)
         assert len(sess_mgr._sessions) == 0
+
+
+def test_reveal_in_file_manager_handles_spaces_commas_and_percent(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    from unittest.mock import patch
+    import live_server as ls
+
+    weird_dir = tmp_path / "Omar ElSultan dubber"
+    weird_dir.mkdir(parents=True, exist_ok=True)
+    weird_file = weird_dir / "Master_95%_AI,Agents.mp4"
+    weird_file.write_bytes(b"mp4")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    with patch("live_server._win32_open_and_select", return_value=True) as mock_select:
+        ls._reveal_in_file_manager(weird_file, is_folder=False)
+        mock_select.assert_called_once_with(weird_file.resolve())
+
+    # If SHOpenFolderAndSelectItems returns False and path contains a comma, open parent folder via os.startfile
+    with (
+        patch("live_server._win32_open_and_select", return_value=False),
+        patch("live_server.os.startfile", create=True) as mock_startfile,
+    ):
+        ls._reveal_in_file_manager(weird_file, is_folder=False)
+        mock_startfile.assert_called_once_with(str(weird_file.parent.resolve()))
+
+    # Without a comma, fallback uses single quoted explorer.exe /select,"<path>" string
+    no_comma_file = weird_dir / "Master_95%_AI_Agents.mp4"
+    no_comma_file.write_bytes(b"mp4")
+    with (
+        patch("live_server._win32_open_and_select", return_value=False),
+        patch("live_server.subprocess.Popen") as mock_popen,
+    ):
+        ls._reveal_in_file_manager(no_comma_file, is_folder=False)
+        mock_popen.assert_called_once()
+        cmd = mock_popen.call_args[0][0]
+        assert isinstance(cmd, str)
+        assert cmd == f'explorer.exe /select,"{no_comma_file.resolve()}"'
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required")
+def test_video_dubbed_runs_download_and_dubbing_in_parallel(tmp_path: Path) -> None:
+    import threading
+
+    both_started = threading.Event()
+    dl_entered = threading.Event()
+    dub_entered = threading.Event()
+
+    class _BarrierLLM(LLMProvider):
+        name = "gemini"
+        model = "gemini-test"
+
+        def generate(self, system_prompt: str, user_prompt: str) -> str:
+            dub_entered.set()
+            if dl_entered.wait(timeout=3.0):
+                both_started.set()
+            return "شرح متوازي سريع عن AI Agents."
+
+    def _barrier_download(url: str, *, quality_height: int, output_format: OutputFormat, dest_dir: Path, on_progress: Any, cancel_event: Any) -> Path:
+        dl_entered.set()
+        if dub_entered.wait(timeout=3.0):
+            both_started.set()
+        on_progress(1.0, "done")
+        return _make_tiny_mp4(dest_dir / "source.mp4")
+
+    out_dir = tmp_path / "par_out"
+    tts_calls: list[int] = []
+    sess_mgr = LiveSessionManager(
+        router_factory=lambda: LLMRouter({"gemini": _BarrierLLM()}),
+        transcript_api_cls=_TimedFakeApi,
+        http_get_json=lambda _u, _t: {"title": "Parallel Lab"},
+        communicator_factory=lambda text, voice, rate: _FakeWavEdge(text, voice, rate=rate, calls=tts_calls),
+        cache_root=out_dir / "_live_cache",
+        auto_fit_duration=False,
+    )
+    job_mgr = DownloadJobManager(
+        session_manager=sess_mgr,
+        download_fn=_barrier_download,
+        title_fn=lambda _vid: "Parallel Lab",
+    )
+    app = create_live_app(sess_mgr, job_manager=job_mgr, output_dir=out_dir)
+
+    with TestClient(app) as client:
+        start = client.post(
+            "/api/jobs",
+            json={
+                "url": "https://youtu.be/dQw4w9WgXcQ",
+                "export_kind": "video_dubbed",
+                "output_format": "mp4",
+                "tts_engine": "edge",
+                "voice": "ar-EG-ShakirNeural",
+            },
+        )
+        assert start.status_code == 200
+        done = _wait_job(client, start.json()["job_id"])
+        assert done["stage"] == JobStage.DONE.value, done
+        assert both_started.is_set(), "Download and dubbing did NOT run concurrently!"

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Protocol
 
-from dotenv import load_dotenv
-
+from src.diagnostics import log_event, log_issue
 from src.models import ProviderFailure, ProviderName, TranslationResult
 from src.paths import get_env_file_path
+from src.secrets_store import decrypt_secret, is_encrypted_value, load_app_env
 
 PROVIDER_PRIORITY: tuple[ProviderName, ...] = (
     ProviderName.GEMINI,
@@ -101,15 +102,17 @@ class RouterConfig:
         load_dotenv_file: bool = True,
     ) -> RouterConfig:
         if load_dotenv_file and env is None:
-            env_path = get_env_file_path()
-            if env_path.exists():
-                load_dotenv(dotenv_path=env_path, override=False)
-            else:
-                load_dotenv(override=False)
+            load_app_env(env_path=get_env_file_path(), override=False)
         source = env if env is not None else os.environ
 
         def _get(key: str, default: str = "") -> str:
-            return (source.get(key) or default).strip()
+            raw = (source.get(key) or default).strip()
+            if raw and is_encrypted_value(raw):
+                try:
+                    return decrypt_secret(raw)
+                except ValueError:
+                    return ""
+            return raw
 
         return cls(
             gemini_api_key=_get("GEMINI_API_KEY"),
@@ -203,15 +206,18 @@ class GeminiProvider:
         self._api_key = api_key
         self.model = model
         self._client = client
+        self._client_lock = threading.Lock()
 
     def _get_client(self):
         if self._client is None:
-            from google import genai
+            with self._client_lock:
+                if self._client is None:
+                    from google import genai
 
-            self._client = genai.Client(
-                api_key=self._api_key,
-                http_options={"api_version": "v1beta"},
-            )
+                    self._client = genai.Client(
+                        api_key=self._api_key,
+                        http_options={"api_version": "v1beta"},
+                    )
         return self._client
 
     def generate(self, system_prompt: str, user_prompt: str) -> str:
@@ -268,18 +274,21 @@ class OpenAICompatibleProvider:
         self._extra_body = extra_body
         self._timeout = timeout
         self._client = client
+        self._client_lock = threading.Lock()
 
     def _get_client(self):
         if self._client is None:
-            from openai import OpenAI
+            with self._client_lock:
+                if self._client is None:
+                    from openai import OpenAI
 
-            self._client = OpenAI(
-                api_key=self._api_key,
-                base_url=self._base_url,
-                default_headers=self._default_headers or None,
-                max_retries=1,
-                timeout=self._timeout,
-            )
+                    self._client = OpenAI(
+                        api_key=self._api_key,
+                        base_url=self._base_url,
+                        default_headers=self._default_headers or None,
+                        max_retries=1,
+                        timeout=self._timeout,
+                    )
         return self._client
 
     def generate(self, system_prompt: str, user_prompt: str) -> str:
@@ -393,7 +402,9 @@ class LLMRouter:
         failures: list[ProviderFailure] = []
 
         if not chain:
-            raise AllProvidersFailedError([], no_configured_providers=True)
+            err = AllProvidersFailedError([], no_configured_providers=True)
+            log_issue("llm_router", str(err), exc=err)
+            raise err
 
         if pref and pref != ProviderName.AUTO.value and pref not in self._providers:
             failures.append(
@@ -415,13 +426,17 @@ class LLMRouter:
                     failures=tuple(failures),
                 )
             except ProviderRateLimitError as exc:
+                log_event("llm_router", f"Provider {provider_name} hit 429 rate limit: {exc}", level="WARNING")
                 failures.append(
                     ProviderFailure(provider=provider_name, error=str(exc), is_rate_limit=True)
                 )
             except Exception as exc:
+                log_event("llm_router", f"Provider {provider_name} failed: {exc}", level="WARNING")
                 is_429 = "429" in str(exc) or "rate limit" in str(exc).lower()
                 failures.append(
                     ProviderFailure(provider=provider_name, error=str(exc), is_rate_limit=is_429)
                 )
 
-        raise AllProvidersFailedError(failures)
+        err = AllProvidersFailedError(failures)
+        log_issue("llm_router", str(err), exc=err, context={"preferred": pref})
+        raise err

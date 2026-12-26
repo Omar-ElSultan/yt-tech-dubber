@@ -1,8 +1,10 @@
 # Environment & secrets
 .env
+.secrets_key
 
-# Generated artifacts
+# Generated artifacts & runtime logs
 outputs/
+logs/
 
 # Python caches & virtualenvs
 __pycache__/

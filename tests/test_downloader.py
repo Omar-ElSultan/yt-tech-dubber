@@ -68,16 +68,43 @@ def _sample_info() -> dict[str, Any]:
 
 def test_build_format_selector_never_downgrades_by_ext() -> None:
     mp4_sel = build_format_selector(2160, OutputFormat.MP4)
+    mp4_video_only = build_format_selector(1080, OutputFormat.MP4, audio_needed=False)
     webm_sel = build_format_selector(1440, OutputFormat.WEBM)
     mkv_sel = build_format_selector(1080, OutputFormat.MKV)
 
     # Height cap must not be constrained by [ext=...] so 4K/2K WebM streams aren't downgraded to 1080p MP4
     assert "height<=2160" in mp4_sel and "[ext=" not in mp4_sel
+    assert "+bestaudio" in mp4_sel
+    assert "height<=1080" in mp4_video_only and "+bestaudio" not in mp4_video_only
     assert "height<=1440" in webm_sel and "[ext=" not in webm_sel
     assert "height<=1080" in mkv_sel
 
-    assert "ext:mp4:m4a" in _build_format_sort(2160, OutputFormat.MP4)
+    mp4_sort = _build_format_sort(2160, OutputFormat.MP4)
+    assert mp4_sort[0] == "res:2160"
+    assert "ext:mp4:m4a" in mp4_sort
+    assert "vcodec:h264" in mp4_sort
+    assert mp4_sort.index("vcodec:h264") < mp4_sort.index("fps")
     assert "ext:webm:opus" in _build_format_sort(1440, OutputFormat.WEBM)
+
+
+def test_download_source_video_passes_parallel_fragment_options(tmp_path: Path) -> None:
+    captured_opts: dict[str, Any] = {}
+
+    def _capture_ydl(opts: dict[str, Any]) -> _FakeYDL:
+        captured_opts.update(opts)
+        return _FakeYDL(opts, _sample_info(), write_file=True)
+
+    download_source_video(
+        "https://youtu.be/dQw4w9WgXcQ",
+        quality_height=1080,
+        output_format=OutputFormat.MP4,
+        dest_dir=tmp_path / "dl_fast",
+        audio_needed=False,
+        ytdlp_factory=_capture_ydl,
+    )
+    assert captured_opts["concurrent_fragment_downloads"] == 8
+    assert captured_opts["http_chunk_size"] == 10 * 1024 * 1024
+    assert "+bestaudio" not in captured_opts["format"]
 
 
 def test_score_video_format_ranks_60fps_above_30fps_mp4() -> None:

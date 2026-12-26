@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from src.diagnostics import log_event, log_issue
 from src.models import AudioMixMode, DubbedSegment, OutputFormat
 
 TIMELINE_SAMPLE_RATE = 24000
@@ -527,16 +528,21 @@ def merge_video_and_dub(
     cmd.extend([*audio_codec_args, *arabic_audio_meta])
 
     if output_format == OutputFormat.MKV:
+        v_mode = "copy"
         cmd.extend(["-c:v", "copy"])
     elif output_format == OutputFormat.MP4:
         if video_codec in _MP4_COMPATIBLE_VCODECS:
+            v_mode = "copy"
             cmd.extend(["-c:v", "copy"])
         else:
+            v_mode = "reencode:libx264"
             cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"])
     elif output_format == OutputFormat.WEBM:
         if video_codec in _WEBM_COMPATIBLE_VCODECS:
+            v_mode = "copy"
             cmd.extend(["-c:v", "copy"])
         else:
+            v_mode = "reencode:vp9"
             cmd.extend(["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0"])
     else:
         raise MergeError(f"Unsupported video merge container: {output_format.value}")
@@ -558,4 +564,20 @@ def merge_video_and_dub(
     if source_duration > 0.0:
         cmd.extend(["-t", f"{source_duration:.3f}"])
 
-    return _run_ffmpeg_atomic(cmd, out, cancel_event=cancel_event)
+    started_at = time.monotonic()
+    log_event(
+        "merger",
+        f"Starting FFmpeg merge into {out.name}",
+        extra={"video_codec": video_codec, "video_mode": v_mode, "mix": effective_mode.value, "srt": embed_srt},
+    )
+    try:
+        result = _run_ffmpeg_atomic(cmd, out, cancel_event=cancel_event)
+        log_event(
+            "merger",
+            f"Finished FFmpeg merge into {out.name}",
+            extra={"elapsed_s": round(time.monotonic() - started_at, 2), "video_mode": v_mode},
+        )
+        return result
+    except MergeError as exc:
+        log_issue("merger", str(exc), exc=exc, context={"output": out.name, "video_mode": v_mode})
+        raise

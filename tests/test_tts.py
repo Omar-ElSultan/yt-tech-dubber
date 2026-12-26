@@ -350,3 +350,49 @@ def test_synthesize_speech_gemini_retries_429_and_auto_cooldown_skips_dead_gemin
         assert len(gemini_calls) == 2
     finally:
         reset_tts_runtime_state()
+
+
+def test_edge_voice_fallback_chains_strictly_preserve_gender() -> None:
+    from src.tts import EDGE_VOICE_FALLBACKS, resolve_voice
+
+    male_voices = {"ar-EG-ShakirNeural", "ar-AE-HamdanNeural", "ar-SA-HamedNeural"}
+    female_voices = {"ar-EG-SalmaNeural", "ar-SA-ZariyahNeural"}
+
+    for voice in male_voices:
+        chain = EDGE_VOICE_FALLBACKS[voice]
+        assert chain[0] == voice
+        assert set(chain).issubset(male_voices), f"Male voice {voice} leaked female fallback: {chain}"
+
+    for voice in female_voices:
+        chain = EDGE_VOICE_FALLBACKS[voice]
+        assert chain[0] == voice
+        assert set(chain).issubset(female_voices), f"Female voice {voice} leaked male fallback: {chain}"
+
+    # Gemini female voices must resolve to a female Edge voice on fallback
+    assert resolve_voice("Kore", engine=TTSEngine.EDGE) in female_voices
+    assert resolve_voice("Aoede", engine=TTSEngine.EDGE) in female_voices
+    assert resolve_voice("Charon", engine=TTSEngine.EDGE) in male_voices
+
+
+def test_synthesize_speech_populates_result_meta_with_winning_voice(tmp_path: Path) -> None:
+    class HamdanWinsEdge:
+        def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
+            self._voice = voice
+
+        async def stream(self):
+            if self._voice == "ar-EG-ShakirNeural":
+                raise RuntimeError("close code 1006")
+            yield {"type": "audio", "data": b"OK-HAMDAN"}
+
+    meta: dict[str, str] = {}
+    out = synthesize_speech(
+        "اختبار تثبيت الصوت الفائز.",
+        tmp_path / "meta_edge.mp3",
+        voice="ar-EG-ShakirNeural",
+        tts_engine=TTSEngine.EDGE,
+        communicator_factory=HamdanWinsEdge,
+        result_meta=meta,
+    )
+    assert out.read_bytes() == b"OK-HAMDAN"
+    assert meta["engine"] == "edge"
+    assert meta["voice"] == "ar-AE-HamdanNeural"

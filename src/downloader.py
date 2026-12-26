@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import shutil
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
+from src.diagnostics import log_event, log_issue
 from src.models import OutputFormat, VideoFormatOption, VideoProbeInfo
 from src.transcript import extract_video_id
 
@@ -65,12 +67,19 @@ def _has_english_captions(info: dict[str, Any]) -> bool:
     return False
 
 
-def build_format_selector(quality_height: int, output_format: OutputFormat) -> str:
+def build_format_selector(
+    quality_height: int,
+    output_format: OutputFormat,
+    *,
+    audio_needed: bool = True,
+) -> str:
     """Build a yt-dlp format selector that strictly honors requested height (never silently downgrades)."""
     h = max(144, int(quality_height))
     # Never constrain ext inside the primary height filter so 2160p/1440p VP9/AV1 WebM
     # isn't silently downgraded to 1080p MP4; container preference uses format_sort instead.
     _ = output_format
+    if not audio_needed:
+        return f"bestvideo[height<={h}]/best[height<={h}]"
     return f"bestvideo[height<={h}]+bestaudio/best[height<={h}]"
 
 
@@ -79,7 +88,9 @@ def _build_format_sort(quality_height: int, output_format: OutputFormat) -> list
     if output_format == OutputFormat.WEBM:
         return [f"res:{h}", "fps", "ext:webm:opus", "tbr"]
     if output_format == OutputFormat.MP4:
-        return [f"res:{h}", "fps", "ext:mp4:m4a", "tbr"]
+        # Keep res:{h} first so 4K/2K aren't downgraded; prefer native H.264 MP4 so FFmpeg
+        # can stream-copy (-c:v copy) instead of slow CPU re-encoding.
+        return [f"res:{h}", "ext:mp4:m4a", "vcodec:h264", "fps", "tbr"]
     return [f"res:{h}", "fps", "tbr"]
 
 
@@ -242,12 +253,14 @@ def download_source_video(
     cancel_event: threading.Event | None = None,
     ytdlp_factory: Callable[[dict[str, Any]], Any] | None = None,
     ffmpeg_bin: str | None = None,
+    audio_needed: bool = True,
 ) -> Path:
     """Download the requested quality tier for a Source Video into dest_dir."""
     video_id = extract_video_id(url)
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
     target_dir = Path(dest_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
+    started_at = time.monotonic()
 
     if cancel_event is not None and cancel_event.is_set():
         raise DownloadCancelledError("Download cancelled before start.")
@@ -258,6 +271,7 @@ def download_source_video(
         else ("webm" if output_format == OutputFormat.WEBM else "mp4")
     )
 
+    progress_lock = threading.Lock()
     progress_state = {"max_fraction": 0.0, "stream_idx": 0}
 
     def _progress_hook(data: dict[str, Any]) -> None:
@@ -270,13 +284,16 @@ def download_source_video(
             total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
             downloaded = data.get("downloaded_bytes") or 0
             raw_frac = min(0.99, max(0.0, float(downloaded) / float(total))) if total > 0 else 0.0
-            # Keep progress monotonic across separate video/audio streams (85% video, 15% audio)
-            if progress_state["stream_idx"] == 0:
-                scaled = raw_frac * 0.85
-            else:
-                scaled = 0.85 + (raw_frac * 0.14)
-            progress_state["max_fraction"] = max(progress_state["max_fraction"], scaled)
-            frac = progress_state["max_fraction"]
+            with progress_lock:
+                # Keep progress monotonic across separate video/audio streams (85% video, 15% audio)
+                if not audio_needed:
+                    scaled = raw_frac * 0.98
+                elif progress_state["stream_idx"] == 0:
+                    scaled = raw_frac * 0.85
+                else:
+                    scaled = 0.85 + (raw_frac * 0.14)
+                progress_state["max_fraction"] = max(progress_state["max_fraction"], scaled)
+                frac = progress_state["max_fraction"]
             parts = [f"تحميل الفيديو {int(frac * 100)}%"]
             speed_str = _format_bytes_rate(data.get("speed"))
             eta_str = _format_eta(data.get("eta"))
@@ -286,42 +303,68 @@ def download_source_video(
                 parts.append(f"ETA {eta_str}")
             on_progress(frac, " - ".join(parts))
         elif status == "finished":
-            progress_state["stream_idx"] += 1
-            progress_state["max_fraction"] = max(
-                progress_state["max_fraction"],
-                0.85 if progress_state["stream_idx"] == 1 else 0.99,
+            with progress_lock:
+                progress_state["stream_idx"] += 1
+                progress_state["max_fraction"] = max(
+                    progress_state["max_fraction"],
+                    0.98 if not audio_needed else (0.85 if progress_state["stream_idx"] == 1 else 0.99),
+                )
+                frac = progress_state["max_fraction"]
+            on_progress(
+                frac,
+                "اكتمل تنزيل مسار الفيديو" if not audio_needed else "جاري دمج مسارات المصدر",
             )
-            on_progress(progress_state["max_fraction"], "جاري دمج مسارات المصدر")
 
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "format": build_format_selector(quality_height, output_format),
+        "format": build_format_selector(quality_height, output_format, audio_needed=audio_needed),
         "format_sort": _build_format_sort(quality_height, output_format),
         "outtmpl": str(target_dir / "source.%(ext)s"),
         "merge_output_format": merge_container,
+        "concurrent_fragment_downloads": 8,
+        "http_chunk_size": 10 * 1024 * 1024,
+        "retries": 5,
+        "fragment_retries": 5,
+        "socket_timeout": 20,
         "progress_hooks": [_progress_hook],
     }
     resolved_ffmpeg = shutil.which(ffmpeg_bin) if ffmpeg_bin else shutil.which("ffmpeg")
     if resolved_ffmpeg:
         opts["ffmpeg_location"] = str(Path(resolved_ffmpeg).resolve().parent)
 
+    log_event(
+        "downloader",
+        f"Starting download for {video_id}",
+        extra={"height": quality_height, "format": output_format.value, "audio_needed": audio_needed},
+    )
     factory = ytdlp_factory or _default_ytdlp_factory
     try:
         with factory(opts) as ydl:
             info = ydl.extract_info(canonical_url, download=True)
     except DownloadCancelledError:
+        log_event("downloader", f"Download cancelled for {video_id}", level="WARNING")
         raise
     except Exception as exc:
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelledError("Download cancelled by user.") from exc
-        raise DownloadError(f"Failed to download video '{video_id}': {exc}") from exc
+        err = DownloadError(f"Failed to download video '{video_id}': {exc}")
+        log_issue("downloader", str(err), exc=exc, context={"video_id": video_id, "height": quality_height})
+        raise err from exc
 
     downloaded_path = _locate_downloaded_file(target_dir, info if isinstance(info, dict) else None)
     if downloaded_path is None:
-        raise DownloadError(f"Download completed for '{video_id}', but no output file was found.")
+        err = DownloadError(f"Download completed for '{video_id}', but no output file was found.")
+        log_issue("downloader", str(err), context={"video_id": video_id})
+        raise err
 
+    elapsed = round(time.monotonic() - started_at, 2)
+    log_event(
+        "downloader",
+        f"Finished download for {video_id}",
+        extra={"elapsed_s": elapsed, "size_bytes": downloaded_path.stat().st_size, "file": downloaded_path.name},
+    )
     if on_progress is not None:
         on_progress(1.0, "اكتمل تحميل الفيديو الأصلي")
     return downloaded_path

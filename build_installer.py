@@ -18,14 +18,14 @@ from build_release import (
 )
 
 APP_NAME = "Omar ElSultan dubber"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 DIST_ROOT = REPO_ROOT / "dist"
 BUILD_ROOT = REPO_ROOT / "build"
 APP_DIST_DIR = DIST_ROOT / APP_NAME
 ISS_PATH = REPO_ROOT / "installer" / "OmarElSultanDubber.iss"
 SETUP_EXE_PATH = DIST_ROOT / "OmarElSultanDubber-v2.1-Setup.exe"
 
-QUICKSTART_AR = """Omar ElSultan dubber v2.1 — دليل البدء السريع
+QUICKSTART_AR = """Omar ElSultan dubber v2.1.2 — دليل البدء السريع
 
 1. بعد التثبيت، افتح البرنامج من اختصار سطح المكتب أو قائمة Start.
 2. يفحص البرنامج تلقائياً الأدوات المطلوبة (FFmpeg و FFprobe و Microsoft Edge WebView2):
@@ -33,10 +33,13 @@ QUICKSTART_AR = """Omar ElSultan dubber v2.1 — دليل البدء السري�
 3. أضف مفتاح الذكاء الاصطناعي المجاني الخاص بك من داخل التطبيق:
    - اضغط أيقونة الإعدادات (أعلى اليسار) -> قسم "مفاتيح الذكاء الاصطناعي".
    - أضف مفتاح Google Gemini المجاني (موصى به للصوت المصري الطبيعي) أو Groq / OpenRouter / NVIDIA NIM.
-   - اضغط "حفظ المفاتيح". تُحفظ مفاتيحك محلياً في %LOCALAPPDATA%\\Omar ElSultan dubber\\.env.
-4. المخرجات (الفيديوهات والملفات الصوتية والترجمة) تُحفظ افتراضياً في:
+   - اضغط "حفظ المفاتيح". تُحفظ مفاتيحك محلياً بشكل مشفّر (Windows DPAPI) داخل %LOCALAPPDATA%\\Omar ElSultan dubber\\.env.
+4. سجل المشاكل واللوجز:
+   - يُحفظ تلقائياً في %LOCALAPPDATA%\\Omar ElSultan dubber\\logs\\ (ملفي app.log و issues.log مع السبب والحل المقترح لكل مشكلة).
+   - يمكنك فتح المجلد بضغطة واحدة من زر "سجل المشاكل واللوجز" داخل إعدادات التطبيق.
+5. المخرجات (الفيديوهات والملفات الصوتية والترجمة) تُحفظ افتراضياً في:
    Videos\\Omar ElSultan dubber
-5. إضافة Chrome (اختيارية):
+6. إضافة Chrome (اختيارية):
    - افتح chrome://extensions -> فعّل Developer mode -> Load unpacked -> اختر مجلد chrome_extension
      (يمكنك فتحه بضغطة واحدة من زر "مجلد إضافة Chrome" داخل إعدادات التطبيق).
 """
@@ -90,7 +93,15 @@ def run_pyinstaller(icon_path: Path) -> None:
         "--specpath",
         str(BUILD_ROOT),
     ]
-    for mod in (*HIDDEN_IMPORTS, "winreg", "certifi"):
+    for mod in (
+        *HIDDEN_IMPORTS,
+        "winreg",
+        "certifi",
+        "ctypes.wintypes",
+        "cryptography.fernet",
+        "src.secrets_store",
+        "src.diagnostics",
+    ):
         cmd.extend(["--hidden-import", mod])
     for excl in EXCLUDED_MODULES:
         cmd.extend(["--exclude-module", excl])
@@ -147,11 +158,11 @@ def audit_no_secrets(folder: Path) -> None:
     for path in folder.rglob("*"):
         if not path.is_file():
             continue
-        if path.name.lower() == ".env":
-            raise RuntimeError(f"SECRET LEAK BLOCKED: found .env in {path}")
+        if path.name.lower() == ".env" or path.name.lower().startswith(".secrets_key"):
+            raise RuntimeError(f"SECRET LEAK BLOCKED: found secret file in {path}")
         if path.suffix.lower() in text_exts or path.name == ".env.example":
             content = path.read_text(encoding="utf-8", errors="ignore")
-            for prefix in FORBIDDEN_SECRET_PREFIXES:
+            for prefix in (*FORBIDDEN_SECRET_PREFIXES, "enc:dpapi:", "enc:fernet:"):
                 if prefix in content:
                     raise RuntimeError(f"SECRET LEAK BLOCKED: found '{prefix}' in {path}")
     print("[build_installer] Secret-leak audit passed (zero .env files or private keys).")

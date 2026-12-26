@@ -7,11 +7,9 @@ import sys
 import uuid
 from pathlib import Path
 
-from dotenv import load_dotenv
-
 APP_DISPLAY_NAME = "Omar ElSultan dubber"
 APP_SLUG = "omar-elsultan-dubber"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 APP_FOLDER_NAME = APP_DISPLAY_NAME
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -113,9 +111,19 @@ def get_default_output_dir() -> Path:
     return get_user_data_dir() / "outputs"
 
 
+def get_logs_dir() -> Path:
+    """Return the persistent directory holding runtime and issue logs."""
+    return get_user_data_dir() / "logs"
+
+
 def get_log_file_path() -> Path:
-    """Return the runtime log path used in windowed frozen builds."""
-    return get_user_data_dir() / "omar-elsultan-dubber.log"
+    """Return the runtime log path used in both dev and windowed frozen builds."""
+    return get_logs_dir() / "app.log"
+
+
+def get_issues_log_path() -> Path:
+    """Return the human-readable issues & solutions journal path."""
+    return get_logs_dir() / "issues.log"
 
 
 def configure_bundled_binaries() -> list[Path]:
@@ -142,10 +150,12 @@ def configure_bundled_binaries() -> list[Path]:
     if prepend:
         os.environ["PATH"] = os.pathsep.join(prepend + existing_parts)
 
-    env_path = get_env_file_path()
-    if env_path.exists():
-        load_dotenv(dotenv_path=env_path, override=False)
-    else:
-        load_dotenv(override=False)
+    from src.secrets_store import load_app_env
+
+    load_app_env(
+        env_path=get_env_file_path(),
+        override=False,
+        migrate_plaintext=is_frozen(),
+    )
 
     return added

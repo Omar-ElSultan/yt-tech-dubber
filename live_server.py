@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import importlib.util
 import json
 import mimetypes
@@ -27,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from src.dependencies import DependencyManager
+from src.diagnostics import log_event, log_issue, read_recent_logs, redact_secrets
 from src.downloader import DownloadError, probe_video_formats
 from src.jobs import (
     DownloadJobManager,
@@ -55,9 +57,17 @@ from src.paths import (
     get_chrome_extension_dir,
     get_default_output_dir,
     get_env_file_path,
+    get_logs_dir,
     get_web_dir,
 )
 from src.realtime import LiveSessionManager
+from src.secrets_store import (
+    SECRET_ENV_VARS,
+    encryption_backend_name,
+    is_encrypted_value,
+    read_env_encryption_map,
+    update_encrypted_env_file,
+)
 from src.transcript import TranscriptExtractionError
 from src.tts import default_voice_for_env, list_voice_choices, reset_tts_runtime_state
 
@@ -77,15 +87,7 @@ ALLOWED_API_KEY_VARS: tuple[str, ...] = (
     "CUSTOM_OPENAI_BASE_URL",
     "CUSTOM_OPENAI_MODEL",
 )
-_SECRET_KEY_VARS = frozenset(
-    {
-        "GEMINI_API_KEY",
-        "GROQ_API_KEY",
-        "NVIDIA_API_KEY",
-        "OPENROUTER_API_KEY",
-        "FREEAI_API_KEY",
-    }
-)
+_SECRET_KEY_VARS = SECRET_ENV_VARS
 
 _LOCAL_ORIGIN_RE = re.compile(r"^http://(127\.0\.0\.1|localhost)(:\d+)?$")
 _RESTRICTED_PREFIXES = ("/api/system", "/api/library", "/api/jobs")
@@ -163,54 +165,32 @@ def _mask_key_value(name: str, value: str) -> str:
 
 
 def _read_keys_status(env_path: Path) -> dict[str, Any]:
+    enc_map = read_env_encryption_map(env_path)
     keys_info: dict[str, dict[str, Any]] = {}
     for var in ALLOWED_API_KEY_VARS:
         raw = (os.environ.get(var) or "").strip()
+        is_secret = var in _SECRET_KEY_VARS
         keys_info[var] = {
             "configured": bool(raw),
             "masked": _mask_key_value(var, raw),
-            "is_secret": var in _SECRET_KEY_VARS,
+            "is_secret": is_secret,
+            "encrypted": bool(enc_map.get(var, False)) if is_secret else False,
         }
     return {
         "keys": keys_info,
         "env_path": str(env_path),
+        "encryption_backend": encryption_backend_name(),
     }
 
 
 def _update_env_file(env_path: Path, updates: dict[str, str], clears: set[str]) -> None:
-    """Atomically update or remove allowlisted keys in .env while preserving unrelated lines."""
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    lines: list[str] = []
-    if env_path.exists():
-        lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
-
-    seen_keys: set[str] = set()
-    new_lines: list[str] = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in line:
-            new_lines.append(line)
-            continue
-        key_part = stripped.split("=", 1)[0].strip()
-        if key_part in clears:
-            continue
-        if key_part in updates:
-            new_lines.append(f"{key_part}={updates[key_part]}")
-            seen_keys.add(key_part)
-            continue
-        new_lines.append(line)
-
-    for key, val in updates.items():
-        if key not in seen_keys and key not in clears:
-            new_lines.append(f"{key}={val}")
-
-    content = "\n".join(new_lines).rstrip() + ("\n" if new_lines else "")
-    tmp_path = env_path.with_name(f".{env_path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp_path.write_text(content, encoding="utf-8")
-        tmp_path.replace(env_path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    """Atomically update or remove allowlisted keys in .env with at-rest encryption for secrets."""
+    update_encrypted_env_file(
+        env_path,
+        updates,
+        clears,
+        secret_keys=_SECRET_KEY_VARS,
+    )
 
 
 def _load_persisted_output_dir(default_dir: Path) -> Path:
@@ -296,19 +276,98 @@ def _pick_folder_native(initial_dir: Path) -> tuple[str | None, str | None]:
         return None, str(exc)
 
 
+_WIN32_SHELL_LOCK = threading.Lock()
+_WIN32_OLE32: Any = None
+_WIN32_SHELL32: Any = None
+
+
+def _get_win32_shell_libs() -> tuple[Any, Any]:
+    global _WIN32_OLE32, _WIN32_SHELL32
+    with _WIN32_SHELL_LOCK:
+        if _WIN32_OLE32 is None or _WIN32_SHELL32 is None:
+            from ctypes import wintypes
+
+            ole32 = ctypes.WinDLL("ole32")
+            ole32.CoInitialize.argtypes = [ctypes.c_void_p]
+            ole32.CoInitialize.restype = ctypes.c_long
+            ole32.CoUninitialize.argtypes = []
+            ole32.CoUninitialize.restype = None
+
+            shell32 = ctypes.WinDLL("shell32")
+            shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+            shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+            shell32.ILFree.argtypes = [ctypes.c_void_p]
+            shell32.ILFree.restype = None
+            shell32.SHOpenFolderAndSelectItems.argtypes = [
+                ctypes.c_void_p,
+                wintypes.UINT,
+                ctypes.POINTER(ctypes.c_void_p),
+                wintypes.DWORD,
+            ]
+            shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+
+            _WIN32_OLE32 = ole32
+            _WIN32_SHELL32 = shell32
+        return _WIN32_OLE32, _WIN32_SHELL32
+
+
+def _win32_open_and_select(target: Path) -> bool:
+    """Select target in Windows Explorer via SHOpenFolderAndSelectItems (handles spaces/commas/Arabic)."""
+    if sys.platform != "win32":
+        return False
+    ole32, shell32 = _get_win32_shell_libs()
+    co_hr = ole32.CoInitialize(None)
+    pidl = None
+    try:
+        pidl = shell32.ILCreateFromPathW(str(target))
+        if not pidl:
+            return False
+        hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+        return hr == 0
+    finally:
+        if pidl:
+            shell32.ILFree(pidl)
+        if co_hr in (0, 1):
+            ole32.CoUninitialize()
+
+
 def _reveal_in_file_manager(target: Path, *, is_folder: bool = False) -> None:
-    if sys.platform == "win32":
-        # explorer /select, breaks when filenames contain commas; fall back to opening parent folder
-        if is_folder or "," in str(target):
-            folder = target if is_folder else target.parent
-            subprocess.Popen(["explorer", str(folder)])
+    resolved = target.resolve()
+    try:
+        if sys.platform == "win32":
+            if is_folder:
+                try:
+                    os.startfile(str(resolved))  # type: ignore[attr-defined]
+                    return
+                except Exception:
+                    subprocess.Popen(["explorer.exe", str(resolved)])
+                    return
+
+            if _win32_open_and_select(resolved):
+                return
+            if "," in str(resolved):
+                os.startfile(str(resolved.parent))  # type: ignore[attr-defined]
+                return
+            try:
+                # Pass as a single command line string so Explorer receives /select,"<path>" cleanly
+                subprocess.Popen(f'explorer.exe /select,"{resolved}"')
+                return
+            except Exception:
+                os.startfile(str(resolved.parent))  # type: ignore[attr-defined]
+                return
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(resolved)] if is_folder else ["open", "-R", str(resolved)])
         else:
-            subprocess.Popen(["explorer", f"/select,{target}"])
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(target)] if is_folder else ["open", "-R", str(target)])
-    else:
-        parent = target if is_folder else target.parent
-        subprocess.Popen(["xdg-open", str(parent)])
+            parent = resolved if is_folder else resolved.parent
+            subprocess.Popen(["xdg-open", str(parent)])
+    except Exception as exc:
+        log_issue(
+            "reveal",
+            f"Failed to open {'folder' if is_folder else 'file'}: {resolved.name}",
+            exc=exc,
+            context={"path": str(resolved), "is_folder": is_folder},
+        )
+        raise
 
 
 def _media_type_for(path: Path) -> str:
@@ -387,6 +446,19 @@ def create_live_app(
         if not _is_restricted_path(request.url.path):
             response.headers["Access-Control-Allow-Private-Network"] = "true"
         return response
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_exception(request: Request, exc: Exception) -> JSONResponse:
+        log_issue(
+            "server",
+            f"Unhandled error on {request.method} {request.url.path}: {exc}",
+            exc=exc,
+            context={"path": request.url.path, "method": request.method},
+        )
+        return JSONResponse(
+            {"detail": f"Internal server error: {redact_secrets(str(exc))}"},
+            status_code=500,
+        )
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -473,6 +545,8 @@ def create_live_app(
             cleaned = str(v or "").strip()
             if "\n" in cleaned or "\r" in cleaned:
                 raise HTTPException(status_code=400, detail=f"Invalid characters in {k}")
+            if k in _SECRET_KEY_VARS and is_encrypted_value(cleaned):
+                raise HTTPException(status_code=400, detail="Enter the raw API key, not an encrypted blob.")
             if cleaned:
                 updates[k] = cleaned
 
@@ -494,6 +568,16 @@ def create_live_app(
         for k, v in updates.items():
             os.environ[k] = v
 
+        log_event(
+            "keys",
+            "Updated encrypted API keys",
+            extra={
+                "updated": sorted(updates.keys()),
+                "cleared": sorted(clears),
+                "backend": encryption_backend_name(),
+            },
+        )
+
         # Force live sessions, TTS cooldowns & router lookup to pick up newly saved keys cleanly
         reset_tts_runtime_state()
         session_manager.close_all()
@@ -502,6 +586,20 @@ def create_live_app(
         status["configured_providers"] = [p.value for p in cfg.configured_providers()]
         status["default_voice"] = default_voice_for_env()
         return status
+
+    @app.get("/api/system/logs")
+    async def get_system_logs(max_lines: int = Query(default=150, ge=10, le=500)) -> dict[str, Any]:
+        return await asyncio.to_thread(read_recent_logs, max_lines=max_lines)
+
+    @app.post("/api/system/open-logs-folder")
+    async def open_logs_folder() -> dict[str, Any]:
+        logs_dir = get_logs_dir()
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            await asyncio.to_thread(_reveal_in_file_manager, logs_dir, is_folder=True)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"تعذّر فتح مجلد السجلات: {exc}") from exc
+        return {"ok": True, "path": str(logs_dir)}
 
     @app.get("/api/system/dependencies")
     async def get_dependencies() -> dict[str, Any]:
@@ -520,7 +618,10 @@ def create_live_app(
         ext_dir = get_chrome_extension_dir()
         if not ext_dir.exists():
             raise HTTPException(status_code=404, detail="chrome_extension folder not found.")
-        await asyncio.to_thread(_reveal_in_file_manager, ext_dir, is_folder=True)
+        try:
+            await asyncio.to_thread(_reveal_in_file_manager, ext_dir, is_folder=True)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"تعذّر فتح مجلد إضافة Chrome: {exc}") from exc
         return {"ok": True, "path": str(ext_dir)}
 
     @app.post("/api/system/reveal")
@@ -528,15 +629,21 @@ def create_live_app(
         out_dir = _current_output_dir()
         if payload.open_folder or not payload.filename:
             out_dir.mkdir(parents=True, exist_ok=True)
-            await asyncio.to_thread(_reveal_in_file_manager, out_dir, is_folder=True)
+            try:
+                await asyncio.to_thread(_reveal_in_file_manager, out_dir, is_folder=True)
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"تعذّر فتح مجلد الحفظ: {exc}") from exc
             return {"ok": True, "path": str(out_dir)}
         try:
             target = resolve_library_file(out_dir, payload.filename)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if not target.exists():
+        if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail="File not found.")
-        await asyncio.to_thread(_reveal_in_file_manager, target, is_folder=False)
+        try:
+            await asyncio.to_thread(_reveal_in_file_manager, target, is_folder=False)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"تعذّر فتح موقع الملف: {exc}") from exc
         return {"ok": True, "path": str(target)}
 
     # ------------------------------------------------------------------
