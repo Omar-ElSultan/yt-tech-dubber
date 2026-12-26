@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "yt-tech-dubber — دبلجة يوتيوب التقنية المباشرة",
-  "version": "2.0.0",
+  "name": "Omar ElSultan dubber — دبلجة يوتيوب التقنية المباشرة",
+  "version": "2.1.0",
   "description": "دبلج فيديوهات اليوتيوب التقنية للعامية المصرية أو الفصحى في الوقت الفعلي مع الحفاظ على المصطلحات الإنجليزية.",
   "permissions": [
     "storage"
@@ -16,7 +16,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "yt-tech-dubber Live",
+    "default_title": "Omar ElSultan dubber",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

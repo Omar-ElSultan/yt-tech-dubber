@@ -1,0 +1,190 @@
+"""Build the full Windows setup installer: dist/OmarElSultanDubber-v2.1-Setup.exe."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from build_release import (
+    EXCLUDED_MODULES,
+    FORBIDDEN_SECRET_PREFIXES,
+    HIDDEN_IMPORTS,
+    ICON_PATH,
+    REPO_ROOT,
+    generate_app_icon,
+)
+
+APP_NAME = "Omar ElSultan dubber"
+APP_VERSION = "2.1.0"
+DIST_ROOT = REPO_ROOT / "dist"
+BUILD_ROOT = REPO_ROOT / "build"
+APP_DIST_DIR = DIST_ROOT / APP_NAME
+ISS_PATH = REPO_ROOT / "installer" / "OmarElSultanDubber.iss"
+SETUP_EXE_PATH = DIST_ROOT / "OmarElSultanDubber-v2.1-Setup.exe"
+
+QUICKSTART_AR = """Omar ElSultan dubber v2.1 — دليل البدء السريع
+
+1. بعد التثبيت، افتح البرنامج من اختصار سطح المكتب أو قائمة Start.
+2. يفحص البرنامج تلقائياً الأدوات المطلوبة (FFmpeg و FFprobe و Microsoft Edge WebView2):
+   - إذا كانت أي أداة غير موجودة على جهازك، يحمّلها ويثبّتها تلقائياً مع شريط تقدم واضح داخل التطبيق.
+3. أضف مفتاح الذكاء الاصطناعي المجاني الخاص بك من داخل التطبيق:
+   - اضغط أيقونة الإعدادات (أعلى اليسار) -> قسم "مفاتيح الذكاء الاصطناعي".
+   - أضف مفتاح Google Gemini المجاني (موصى به للصوت المصري الطبيعي) أو Groq / OpenRouter / NVIDIA NIM.
+   - اضغط "حفظ المفاتيح". تُحفظ مفاتيحك محلياً في %LOCALAPPDATA%\\Omar ElSultan dubber\\.env.
+4. المخرجات (الفيديوهات والملفات الصوتية والترجمة) تُحفظ افتراضياً في:
+   Videos\\Omar ElSultan dubber
+5. إضافة Chrome (اختيارية):
+   - افتح chrome://extensions -> فعّل Developer mode -> Load unpacked -> اختر مجلد chrome_extension
+     (يمكنك فتحه بضغطة واحدة من زر "مجلد إضافة Chrome" داخل إعدادات التطبيق).
+"""
+
+
+def find_iscc() -> Path:
+    candidates = [
+        shutil.which("ISCC"),
+        shutil.which("iscc"),
+        str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Inno Setup 6" / "ISCC.exe"),
+        r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        r"C:\Program Files\Inno Setup 6\ISCC.exe",
+    ]
+    for cand in candidates:
+        if cand and Path(cand).exists():
+            return Path(cand).resolve()
+    raise FileNotFoundError(
+        "Inno Setup 6 compiler (ISCC.exe) not found. Install via: winget install JRSoftware.InnoSetup"
+    )
+
+
+def run_pyinstaller(icon_path: Path) -> None:
+    cmd = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onedir",
+        "--windowed",
+        "--name",
+        APP_NAME,
+        "--icon",
+        str(icon_path),
+        "--add-data",
+        f"{REPO_ROOT / 'web'};web",
+        "--collect-data",
+        "certifi",
+        "--collect-all",
+        "webview",
+        "--collect-all",
+        "clr_loader",
+        "--collect-all",
+        "pythonnet",
+        "--collect-submodules",
+        "yt_dlp",
+        "--distpath",
+        str(DIST_ROOT),
+        "--workpath",
+        str(BUILD_ROOT),
+        "--specpath",
+        str(BUILD_ROOT),
+    ]
+    for mod in (*HIDDEN_IMPORTS, "winreg", "certifi"):
+        cmd.extend(["--hidden-import", mod])
+    for excl in EXCLUDED_MODULES:
+        cmd.extend(["--exclude-module", excl])
+    cmd.append(str(REPO_ROOT / "desktop_app.py"))
+
+    print(f"[build_installer] Running PyInstaller for '{APP_NAME}' v{APP_VERSION}...")
+    subprocess.run(cmd, check=True, cwd=str(REPO_ROOT))
+
+
+def ensure_vc_runtime_dlls(app_dir: Path) -> None:
+    """Copy missing VC++ runtime DLLs into _internal/ and verify critical runtime binaries."""
+    internal_dir = app_dir / "_internal"
+    if not internal_dir.is_dir():
+        raise RuntimeError(f"Expected PyInstaller _internal directory missing: {internal_dir}")
+
+    sys32 = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+    existing_lower = {p.name.lower() for p in internal_dir.iterdir() if p.is_file()}
+    for dll_name in ("msvcp140.dll", "msvcp140_1.dll"):
+        if dll_name.lower() in existing_lower:
+            continue
+        src = sys32 / dll_name
+        if src.is_file():
+            shutil.copy2(src, internal_dir / dll_name)
+            existing_lower.add(dll_name.lower())
+
+    exe_path = app_dir / f"{APP_NAME}.exe"
+    if not exe_path.is_file():
+        raise RuntimeError(f"Expected executable missing: {exe_path}")
+
+    required_dlls = ("python314.dll", "python3.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+    missing = [name for name in required_dlls if name not in existing_lower]
+    if missing:
+        raise RuntimeError(
+            f"Missing required Python/VC++ runtime DLLs in {internal_dir}: {', '.join(missing)}"
+        )
+    print("[build_installer] Verified Python & VC++ runtime DLLs in _internal/.")
+
+
+def copy_installer_extras() -> None:
+    ext_dst = APP_DIST_DIR / "chrome_extension"
+    if ext_dst.exists():
+        shutil.rmtree(ext_dst)
+    shutil.copytree(REPO_ROOT / "chrome_extension", ext_dst)
+
+    env_example = REPO_ROOT / ".env.example"
+    if env_example.exists():
+        shutil.copy2(env_example, APP_DIST_DIR / ".env.example")
+
+    (APP_DIST_DIR / "اقرأني - دليل التشغيل.txt").write_text(QUICKSTART_AR, encoding="utf-8")
+
+
+def audit_no_secrets(folder: Path) -> None:
+    text_exts = {".txt", ".md", ".json", ".js", ".html", ".css", ".py", ".env", ".example", ".cfg", ".ini"}
+    for path in folder.rglob("*"):
+        if not path.is_file():
+            continue
+        if path.name.lower() == ".env":
+            raise RuntimeError(f"SECRET LEAK BLOCKED: found .env in {path}")
+        if path.suffix.lower() in text_exts or path.name == ".env.example":
+            content = path.read_text(encoding="utf-8", errors="ignore")
+            for prefix in FORBIDDEN_SECRET_PREFIXES:
+                if prefix in content:
+                    raise RuntimeError(f"SECRET LEAK BLOCKED: found '{prefix}' in {path}")
+    print("[build_installer] Secret-leak audit passed (zero .env files or private keys).")
+
+
+def compile_inno_setup(iscc_path: Path) -> Path:
+    SETUP_EXE_PATH.unlink(missing_ok=True)
+    print(f"[build_installer] Compiling Inno Setup installer via {iscc_path}...")
+    subprocess.run([str(iscc_path), str(ISS_PATH)], check=True, cwd=str(REPO_ROOT))
+    if not SETUP_EXE_PATH.exists():
+        raise FileNotFoundError(f"Expected setup exe not produced: {SETUP_EXE_PATH}")
+    return SETUP_EXE_PATH
+
+
+def main() -> int:
+    iscc_path = find_iscc()
+    icon_path = generate_app_icon(ICON_PATH)
+    print(f"[build_installer] Using ISCC: {iscc_path}")
+    print(f"[build_installer] Generated icon: {icon_path}")
+
+    if APP_DIST_DIR.exists():
+        shutil.rmtree(APP_DIST_DIR)
+
+    run_pyinstaller(icon_path)
+    ensure_vc_runtime_dlls(APP_DIST_DIR)
+    copy_installer_extras()
+    audit_no_secrets(APP_DIST_DIR)
+    setup_exe = compile_inno_setup(iscc_path)
+
+    size_mb = setup_exe.stat().st_size / (1024 * 1024)
+    print(f"\n[build_installer] DONE! Full installer ready: {setup_exe} ({size_mb:.1f} MB)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -18,7 +18,8 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-from src.paths import configure_bundled_binaries, get_log_file_path, is_frozen
+from src.dependencies import DependencyManager, detect_webview2, scan_dependencies
+from src.paths import APP_DISPLAY_NAME, APP_SLUG, configure_bundled_binaries, get_log_file_path, is_frozen
 
 configure_bundled_binaries()
 
@@ -45,7 +46,7 @@ import uvicorn
 
 from live_server import APP_VERSION, DEFAULT_LIVE_HOST, DEFAULT_LIVE_PORT, app as studio_app
 
-WINDOW_TITLE = "yt-tech-dubber Studio"
+WINDOW_TITLE = APP_DISPLAY_NAME
 DEFAULT_WIDTH = 1440
 DEFAULT_HEIGHT = 920
 MIN_WIDTH = 1024
@@ -80,7 +81,7 @@ def _probe_existing_dubber(host: str, port: int, timeout: float = 0.8) -> bool:
             if resp.status != 200:
                 return False
             data = json.loads(resp.read().decode("utf-8"))
-            return data.get("status") == "ok" and data.get("app") == "yt-tech-dubber"
+            return data.get("status") == "ok" and data.get("app") in (APP_SLUG, "yt-tech-dubber")
     except Exception:
         return False
 
@@ -159,19 +160,24 @@ def _launch_pywebview(url: str) -> None:
 
 
 def _run_smoke_test(url: str) -> int:
-    """Verify frozen/dev runtime serves UI, health, bundled ffmpeg/yt-dlp, keys, and WebView2."""
+    """Verify frozen/dev runtime serves UI, health, dependencies endpoint, keys, and WebView2."""
     with _NO_PROXY_OPENER.open(f"{url}/api/health", timeout=5.0) as resp:
         assert resp.status == 200, f"/api/health HTTP {resp.status}"
         health = json.loads(resp.read().decode("utf-8"))
     assert health.get("status") == "ok", f"Bad health status: {health}"
     assert health.get("version") == APP_VERSION, f"Unexpected version: {health}"
-    assert health.get("ffmpeg_available") is True, "Bundled ffmpeg not detected on PATH"
+    assert health.get("name") == APP_DISPLAY_NAME, f"Unexpected app name: {health}"
     assert health.get("ytdlp_available") is True, "Bundled yt-dlp not importable"
+
+    with _NO_PROXY_OPENER.open(f"{url}/api/system/dependencies", timeout=5.0) as resp:
+        assert resp.status == 200, f"/api/system/dependencies HTTP {resp.status}"
+        deps_payload = json.loads(resp.read().decode("utf-8"))
+    assert "tools" in deps_payload and "missing_ids" in deps_payload, "Bad dependencies payload"
 
     with _NO_PROXY_OPENER.open(f"{url}/", timeout=5.0) as resp:
         assert resp.status == 200, f"/ HTTP {resp.status}"
         html = resp.read().decode("utf-8", errors="replace")
-    assert "yt-tech-dubber" in html, "Studio HTML missing brand marker"
+    assert APP_DISPLAY_NAME in html, "Studio HTML missing brand marker"
 
     with _NO_PROXY_OPENER.open(f"{url}/api/system/keys", timeout=5.0) as resp:
         assert resp.status == 200, f"/api/system/keys HTTP {resp.status}"
@@ -182,12 +188,35 @@ def _run_smoke_test(url: str) -> int:
     from webview.platforms import edgechromium
 
     print(
-        f"SMOKE_TEST_PASSED version={health['version']} "
-        f"ffmpeg={health['ffmpeg_available']} ytdlp={health['ytdlp_available']} "
-        f"renderer={edgechromium.renderer} providers={health['configured_providers']}",
+        f"SMOKE_TEST_PASSED name={health['name']!r} version={health['version']} "
+        f"ffmpeg={health['ffmpeg_available']} ffprobe={health['ffprobe_available']} "
+        f"ytdlp={health['ytdlp_available']} all_deps_ready={health['all_deps_ready']} "
+        f"missing={health['missing_deps']} renderer={edgechromium.renderer}",
         flush=True,
     )
     return 0
+
+
+def _run_auto_install_deps() -> int:
+    """Headlessly scan and auto-install any missing runtime dependencies."""
+    before = scan_dependencies()
+    print(f"DEPS_BEFORE all_ready={before['all_ready']} missing={before['missing_ids']}", flush=True)
+    if before["all_ready"]:
+        print("AUTO_INSTALL_DONE nothing_missing", flush=True)
+        return 0
+    mgr = DependencyManager()
+    mgr.start_install_missing()
+    while True:
+        snap = mgr.get_snapshot()
+        inst = snap["install"]
+        if not inst["running"]:
+            print(
+                f"AUTO_INSTALL_DONE stage={inst['stage']} installed={inst['installed_tools']} "
+                f"all_ready={snap['all_ready']} missing={snap['missing_ids']} error={inst['error']}",
+                flush=True,
+            )
+            return 0 if (inst["stage"] == "done" and snap["all_ready"]) else 1
+        time.sleep(0.5)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -217,9 +246,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--smoke-test",
         action="store_true",
-        help="Start backend, verify health/UI/binaries/WebView2, print SMOKE_TEST_PASSED, and exit.",
+        help="Start backend, verify health/UI/dependencies/WebView2, print SMOKE_TEST_PASSED, and exit.",
+    )
+    parser.add_argument(
+        "--auto-install-deps",
+        action="store_true",
+        help="Headlessly scan and auto-install any missing runtime tools (FFmpeg/FFprobe/WebView2).",
     )
     args = parser.parse_args(argv)
+
+    if args.auto_install_deps:
+        return _run_auto_install_deps()
 
     bind_host = args.host
     client_host = _normalize_client_host(bind_host)
@@ -266,12 +303,19 @@ def main(argv: list[str] | None = None) -> int:
             if not _launch_app_mode_browser(url):
                 webbrowser.open(url)
         else:
-            try:
-                _launch_pywebview(url)
-            except Exception as exc:
-                print(f"[yt-tech-dubber] pywebview unavailable ({exc}); falling back to app window.")
+            if not detect_webview2().installed:
+                print(
+                    f"[{APP_DISPLAY_NAME}] Edge WebView2 not detected; opening browser UI to auto-install dependencies."
+                )
                 if not _launch_app_mode_browser(url):
                     webbrowser.open(url)
+            else:
+                try:
+                    _launch_pywebview(url)
+                except Exception as exc:
+                    print(f"[{APP_DISPLAY_NAME}] pywebview unavailable ({exc}); falling back to app window.")
+                    if not _launch_app_mode_browser(url):
+                        webbrowser.open(url)
         return 0
     except KeyboardInterrupt:
         return 0
@@ -280,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
         print(tb, file=sys.stderr, flush=True)
         if not args.smoke_test and is_frozen():
             _show_error_dialog(
-                f"Failed to start yt-tech-dubber Studio:\n{exc}\n\nLog: {get_log_file_path()}"
+                f"Failed to start {APP_DISPLAY_NAME}:\n{exc}\n\nLog: {get_log_file_path()}"
             )
         return 1
     finally:

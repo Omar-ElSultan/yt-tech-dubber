@@ -51,6 +51,9 @@
     selectedLibraryFile: null,
     pendingDeleteFile: null,
     pendingDeleteTimer: null,
+    autoDepInstallTriggered: false,
+    depsPollTimer: null,
+    depsRunning: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -304,10 +307,143 @@
     }
   }
 
+  function stopDepsPolling() {
+    if (state.depsPollTimer) {
+      clearInterval(state.depsPollTimer);
+      state.depsPollTimer = null;
+    }
+  }
+
+  function renderDependenciesSnapshot(snap) {
+    if (!snap) return;
+    const tools = Array.isArray(snap.tools) ? snap.tools : [];
+    const byId = {};
+    for (const t of tools) byId[t.id] = t;
+
+    const setToolDiag = (elId, tool) => {
+      const el = $(elId);
+      if (!el || !tool) return;
+      if (tool.installed) {
+        el.textContent = tool.version ? `${tool.version}` : "مثبت";
+        el.style.color = "var(--status-ok)";
+      } else {
+        el.textContent = "غير مثبت";
+        el.style.color = "var(--status-err)";
+      }
+    };
+    setToolDiag("diag-ffmpeg", byId.ffmpeg);
+    setToolDiag("diag-ffprobe", byId.ffprobe);
+    setToolDiag("diag-ytdlp", byId.ytdlp);
+    setToolDiag("diag-webview2", byId.webview2);
+
+    const inst = snap.install || {};
+    const running = Boolean(inst.running);
+    state.depsRunning = running;
+
+    const banner = $("deps-banner");
+    const dot = $("deps-banner-dot");
+    const txt = $("deps-banner-text");
+    const fill = $("deps-progress-fill");
+    const pct = $("deps-progress-pct");
+    const actionBtn = $("deps-banner-action");
+    const drawerFeedback = $("deps-drawer-feedback");
+
+    const needsAttention = !snap.all_ready || running || inst.stage === "error";
+    if (!banner) return;
+
+    if (!needsAttention) {
+      banner.classList.add("hidden");
+      if (drawerFeedback) {
+        drawerFeedback.className = "inline-feedback ok";
+        drawerFeedback.textContent = "كل الأدوات المطلوبة مثبتة وجاهزة.";
+      }
+      stopDepsPolling();
+      return;
+    }
+
+    banner.classList.remove("hidden");
+    const percent = Math.round(Math.max(0, Math.min(1, inst.progress || 0)) * 100);
+    fill.style.width = `${percent}%`;
+    fill.className = `deps-progress-fill ${inst.stage || ""}`;
+    pct.textContent = `${percent}%`;
+
+    if (running) {
+      dot.className = "dot warn";
+      txt.textContent = inst.message || "جاري تحميل وتثبيت الأدوات المطلوبة...";
+      actionBtn.textContent = "إلغاء";
+    } else if (inst.stage === "error") {
+      dot.className = "dot err";
+      txt.textContent = inst.message || "تعذّر تثبيت بعض الأدوات المطلوبة.";
+      actionBtn.textContent = "إعادة المحاولة";
+      if (drawerFeedback) {
+        drawerFeedback.className = "inline-feedback err";
+        drawerFeedback.textContent = inst.error || "فشل تثبيت الأدوات.";
+      }
+    } else {
+      dot.className = "dot warn";
+      const missingList = (snap.missing_ids || []).join(", ");
+      txt.textContent = `أدوات ناقصة مطلوبة: ${missingList}`;
+      actionBtn.textContent = "تثبيت الآن";
+    }
+  }
+
+  function ensureDepsPolling() {
+    if (state.depsPollTimer) return;
+    state.depsPollTimer = setInterval(async () => {
+      try {
+        const res = await fetch("/api/system/dependencies");
+        if (!res.ok) return;
+        const snap = await res.json();
+        renderDependenciesSnapshot(snap);
+        if (!snap.install || !snap.install.running) {
+          stopDepsPolling();
+          await loadHealth();
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 800);
+  }
+
+  async function startDependencyInstall() {
+    try {
+      const res = await fetch("/api/system/dependencies/install", { method: "POST" });
+      if (!res.ok) return;
+      const snap = await res.json();
+      renderDependenciesSnapshot(snap);
+      if (snap.install && snap.install.running) ensureDepsPolling();
+    } catch {
+      const txt = $("deps-banner-text");
+      if (txt) txt.textContent = "تعذّر بدء تثبيت الأدوات.";
+    }
+  }
+
+  async function checkDependencies({ autoInstall = false } = {}) {
+    try {
+      const res = await fetch("/api/system/dependencies");
+      if (!res.ok) return;
+      const snap = await res.json();
+      renderDependenciesSnapshot(snap);
+      if (snap.install && snap.install.running) {
+        ensureDepsPolling();
+        return;
+      }
+      if (autoInstall && !snap.all_ready && !state.autoDepInstallTriggered) {
+        state.autoDepInstallTriggered = true;
+        await startDependencyInstall();
+      }
+    } catch {
+      // Ignore startup error
+    }
+  }
+
   function setDrawerOpen(open) {
     $("settings-drawer").classList.toggle("hidden", !open);
     $("drawer-backdrop").classList.toggle("hidden", !open);
-    if (open) loadSystemKeys();
+    if (open) {
+      loadSystemKeys();
+      checkDependencies({ autoInstall: false });
+    }
   }
 
   // ------------------------------------------------------------------
@@ -328,6 +464,9 @@
         : "—";
       $("diag-providers").textContent = providers || "غير مهيأ";
       $("diag-ffmpeg").textContent = data.ffmpeg_available ? "متوفر" : "غير متوفر";
+      if ($("diag-ffprobe")) {
+        $("diag-ffprobe").textContent = data.ffprobe_available ? "متوفر" : "غير متوفر";
+      }
       $("diag-ytdlp").textContent = data.ytdlp_available ? "متوفر" : "غير متوفر";
 
       if (data.output_dir) {
@@ -1361,6 +1500,22 @@
       state.bannerDismissed = true;
       $("setup-banner").classList.add("hidden");
     });
+    $("deps-banner-action").addEventListener("click", async () => {
+      if (state.depsRunning) {
+        await fetch("/api/system/dependencies/cancel", { method: "POST" });
+        await checkDependencies({ autoInstall: false });
+      } else {
+        await startDependencyInstall();
+      }
+    });
+    $("check-deps-btn").addEventListener("click", () => startDependencyInstall());
+    $("open-ext-folder-btn").addEventListener("click", async () => {
+      const res = await fetch("/api/system/open-extension-folder", { method: "POST" });
+      if (!res.ok && $("deps-drawer-feedback")) {
+        $("deps-drawer-feedback").className = "inline-feedback err";
+        $("deps-drawer-feedback").textContent = "تعذّر فتح مجلد إضافة Chrome.";
+      }
+    });
 
     for (const id of ["style-select", "tts-engine-select", "voice-select", "provider-select", "rate-select"]) {
       $(id).addEventListener("change", saveStoredSettings);
@@ -1446,6 +1601,7 @@
   updateDownloadFormVisibility();
   prefillFromQuery();
   loadHealth();
+  checkDependencies({ autoInstall: true });
   loadJobs();
   loadLibrary();
 })();

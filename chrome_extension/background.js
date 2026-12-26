@@ -54,7 +54,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           ok: false,
           status: 0,
           data: null,
-          error: "الخادم المحلي غير شغّال. شغّل start_desktop_app.bat أولاً.",
+          error: "الخادم المحلي غير شغّال. افتح تطبيق Omar ElSultan dubber أولاً.",
         });
       }
     })();

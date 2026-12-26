@@ -56,7 +56,7 @@ async function checkServer(serverUrl, selectedVoice) {
     }
   } else {
     box.className = "status-box err";
-    statusText.textContent = "الخادم المحلي غير شغّال. شغّل start_desktop_app.bat أولاً.";
+    statusText.textContent = "الخادم المحلي غير شغّال. افتح تطبيق Omar ElSultan dubber أولاً.";
   }
 }
 

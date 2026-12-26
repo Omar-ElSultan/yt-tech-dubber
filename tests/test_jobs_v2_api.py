@@ -145,9 +145,10 @@ def test_v2_job_manager_and_api_end_to_end_reuses_cache_and_cleans_tmp(tmp_path:
     app = create_live_app(sess_mgr, job_manager=job_mgr, output_dir=out_dir, probe_fn=_fake_probe)
 
     with TestClient(app) as client:
-        # Health reports v2.0.0
+        # Health reports v2.1.0
         health = client.get("/api/health").json()
-        assert health["version"] == "2.0.0"
+        assert health["version"] == "2.1.0"
+        assert health["name"] == "Omar ElSultan dubber"
         assert health["ffmpeg_available"] is True
 
         # Probe endpoint returns structured qualities

@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from src.dependencies import DependencyManager
 from src.downloader import DownloadError, probe_video_formats
 from src.jobs import (
     DownloadJobManager,
@@ -47,7 +48,11 @@ from src.models import (
     VideoProbeInfo,
 )
 from src.paths import (
+    APP_DISPLAY_NAME,
+    APP_SLUG,
+    APP_VERSION,
     configure_bundled_binaries,
+    get_chrome_extension_dir,
     get_default_output_dir,
     get_env_file_path,
     get_web_dir,
@@ -56,7 +61,6 @@ from src.realtime import LiveSessionManager
 from src.transcript import TranscriptExtractionError
 from src.tts import default_voice_for_env, list_voice_choices
 
-APP_VERSION = "2.0.0"
 DEFAULT_LIVE_HOST = "127.0.0.1"
 DEFAULT_LIVE_PORT = 8765
 WEB_DIR = get_web_dir()
@@ -323,14 +327,16 @@ def create_live_app(
     manager: LiveSessionManager | None = None,
     *,
     job_manager: DownloadJobManager | None = None,
+    dependency_manager: DependencyManager | None = None,
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
     probe_fn: Callable[[str], VideoProbeInfo] = probe_video_formats,
 ) -> FastAPI:
-    """Create the FastAPI v2 app for Desktop Studio, Live Watch, Download & Merge, and Extension."""
+    """Create the FastAPI v2.1 app for Omar ElSultan dubber Desktop Studio & Chrome Extension."""
     configure_bundled_binaries()
     requested_dir = Path(output_dir).resolve()
     session_manager = manager or LiveSessionManager(cache_root=requested_dir / "_live_cache")
     jobs = job_manager or DownloadJobManager(session_manager=session_manager)
+    deps = dependency_manager or DependencyManager()
     config_lock = threading.Lock()
     use_persistence = requested_dir == DEFAULT_OUTPUT_DIR.resolve()
     initial_dir = _load_persisted_output_dir(requested_dir) if use_persistence else requested_dir
@@ -344,16 +350,18 @@ def create_live_app(
     async def lifespan(_app: FastAPI):
         _current_output_dir().mkdir(parents=True, exist_ok=True)
         yield
+        deps.close()
         jobs.close_all()
         session_manager.close_all()
 
     app = FastAPI(
-        title="yt-tech-dubber v2 Studio Server",
+        title=f"{APP_DISPLAY_NAME} Studio Server",
         version=APP_VERSION,
         lifespan=lifespan,
     )
     app.state.session_manager = session_manager
     app.state.job_manager = jobs
+    app.state.dependency_manager = deps
 
     app.add_middleware(
         CORSMiddleware,
@@ -398,17 +406,23 @@ def create_live_app(
     async def health() -> dict[str, Any]:
         cfg = RouterConfig.from_env()
         configured = [p.value for p in cfg.configured_providers()]
+        dep_report = await asyncio.to_thread(deps.get_snapshot)
+        tools_by_id = {t["id"]: t for t in dep_report.get("tools", [])}
         return {
             "status": "ok",
-            "app": "yt-tech-dubber",
+            "app": APP_SLUG,
+            "name": APP_DISPLAY_NAME,
             "version": APP_VERSION,
             "default_voice": default_voice_for_env(),
             "voices": [{"label": label, "id": vid} for label, vid in list_voice_choices()],
             "configured_providers": configured,
             "providers": [p.value for p in ProviderName],
             "output_dir": str(_current_output_dir()),
-            "ffmpeg_available": shutil.which("ffmpeg") is not None,
-            "ytdlp_available": importlib.util.find_spec("yt_dlp") is not None,
+            "ffmpeg_available": bool(tools_by_id.get("ffmpeg", {}).get("installed")),
+            "ffprobe_available": bool(tools_by_id.get("ffprobe", {}).get("installed")),
+            "ytdlp_available": bool(tools_by_id.get("ytdlp", {}).get("installed")),
+            "all_deps_ready": bool(dep_report.get("all_ready")),
+            "missing_deps": dep_report.get("missing_ids", []),
         }
 
     @app.get("/api/system/config")
@@ -488,6 +502,26 @@ def create_live_app(
             "Charon" if (os.environ.get("GEMINI_API_KEY") or "").strip() else "ar-EG-ShakirNeural"
         )
         return status
+
+    @app.get("/api/system/dependencies")
+    async def get_dependencies() -> dict[str, Any]:
+        return await asyncio.to_thread(deps.get_snapshot)
+
+    @app.post("/api/system/dependencies/install")
+    async def install_dependencies() -> dict[str, Any]:
+        return await asyncio.to_thread(deps.start_install_missing)
+
+    @app.post("/api/system/dependencies/cancel")
+    async def cancel_dependencies() -> dict[str, Any]:
+        return await asyncio.to_thread(deps.cancel)
+
+    @app.post("/api/system/open-extension-folder")
+    async def open_extension_folder() -> dict[str, Any]:
+        ext_dir = get_chrome_extension_dir()
+        if not ext_dir.exists():
+            raise HTTPException(status_code=404, detail="chrome_extension folder not found.")
+        await asyncio.to_thread(_reveal_in_file_manager, ext_dir, is_folder=True)
+        return {"ok": True, "path": str(ext_dir)}
 
     @app.post("/api/system/reveal")
     async def reveal_path(payload: RevealPayload) -> dict[str, Any]:
@@ -765,7 +799,7 @@ def main(argv: list[str] | None = None) -> None:
 
     client_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
     url = f"http://{client_host}:{args.port}"
-    print(f"\n[yt-tech-dubber v{APP_VERSION}] Studio server at {url}")
+    print(f"\n[{APP_DISPLAY_NAME} v{APP_VERSION}] Studio server at {url}")
     print(f"  - Studio UI & Live Watch   : {url}")
     print("  - Chrome Extension Backend : Ready (load 'chrome_extension/' in chrome://extensions)\n")
 

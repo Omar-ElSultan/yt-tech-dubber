@@ -348,6 +348,65 @@ button:disabled {
   cursor: not-allowed;
 }
 
+/* Automatic runtime dependency installer banner */
+.deps-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 16px;
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--accent);
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+.deps-banner-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.deps-banner-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+
+.deps-progress-track {
+  height: 4px;
+  width: 100%;
+  background: var(--bg-canvas);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.deps-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 220ms ease;
+}
+
+.deps-progress-fill.done {
+  background: var(--status-ok);
+}
+
+.deps-progress-fill.error {
+  background: var(--status-err);
+}
+
+.drawer-tool-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
 /* Calm zero-key setup banner (hidden when at least one provider key is configured) */
 .setup-banner {
   flex-shrink: 0;
@@ -392,13 +451,16 @@ button:disabled {
 }
 
 .key-status {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+  font-family: var(--font-ar);
   font-size: 11px;
   color: var(--ink-muted);
 }
 
 .key-status.ok {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  direction: ltr;
+  unicode-bidi: isolate;
   color: var(--status-ok);
 }
 

@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>yt-tech-dubber Studio — Live Synced Player</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2.0.1" />
+  <title>Omar ElSultan dubber — Live Synced Player</title>
+  <link rel="stylesheet" href="/static/styles.css?v=2.1" />
 </head>
 <body>
   <div class="studio-shell">
@@ -16,8 +16,8 @@
           <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
           <line x1="12" y1="19" x2="12" y2="22"/>
         </svg>
-        <span class="brand-name"><bdi dir="ltr">yt-tech-dubber</bdi></span>
-        <span class="version-tag"><bdi dir="ltr">v2.0</bdi></span>
+        <span class="brand-name"><bdi dir="ltr">Omar ElSultan dubber</bdi></span>
+        <span class="version-tag"><bdi dir="ltr">v2.1</bdi></span>
       </div>
 
       <nav class="tab-switcher" role="tablist" aria-label="أقسام التطبيق">
@@ -70,6 +70,23 @@
         </button>
       </div>
     </header>
+
+    <!-- Automatic dependency installer banner (shown when FFmpeg/FFprobe/WebView2 is missing) -->
+    <div id="deps-banner" class="deps-banner hidden" role="status">
+      <div class="deps-banner-main">
+        <div class="deps-banner-title">
+          <span class="dot warn" id="deps-banner-dot"></span>
+          <span id="deps-banner-text">جاري فحص الأدوات المطلوبة...</span>
+        </div>
+        <div class="deps-progress-track">
+          <div id="deps-progress-fill" class="deps-progress-fill"></div>
+        </div>
+      </div>
+      <div class="setup-banner-actions">
+        <span class="mono-val muted"><bdi dir="ltr" id="deps-progress-pct">0%</bdi></span>
+        <button id="deps-banner-action" class="btn-outline" type="button">تثبيت الآن</button>
+      </div>
+    </div>
 
     <!-- Calm zero-key onboarding banner (shown only when zero AI keys are configured) -->
     <div id="setup-banner" class="setup-banner hidden" role="status">
@@ -475,7 +492,7 @@
         <div class="drawer-divider"></div>
 
         <div class="drawer-section">
-          <h3>البيئة المحلية</h3>
+          <h3>الأدوات والبيئة المحلية</h3>
           <dl class="diag-list">
             <div class="diag-stack">
               <dt>المزودات المفعّلة</dt>
@@ -483,13 +500,26 @@
             </div>
             <div>
               <dt><bdi dir="ltr">FFmpeg</bdi></dt>
-              <dd id="diag-ffmpeg">—</dd>
+              <dd class="mono-val" dir="ltr" id="diag-ffmpeg">—</dd>
+            </div>
+            <div>
+              <dt><bdi dir="ltr">FFprobe</bdi></dt>
+              <dd class="mono-val" dir="ltr" id="diag-ffprobe">—</dd>
             </div>
             <div>
               <dt><bdi dir="ltr">yt-dlp</bdi></dt>
-              <dd id="diag-ytdlp">—</dd>
+              <dd class="mono-val" dir="ltr" id="diag-ytdlp">—</dd>
+            </div>
+            <div>
+              <dt><bdi dir="ltr">WebView2</bdi></dt>
+              <dd class="mono-val" dir="ltr" id="diag-webview2">—</dd>
             </div>
           </dl>
+          <div class="drawer-tool-actions">
+            <button id="check-deps-btn" class="btn-outline" type="button">فحص وتثبيت الأدوات</button>
+            <button id="open-ext-folder-btn" class="btn-ghost" type="button">مجلد إضافة Chrome</button>
+          </div>
+          <div id="deps-drawer-feedback" class="inline-feedback" role="status"></div>
         </div>
 
         <div class="drawer-divider"></div>
@@ -507,6 +537,6 @@
   </div>
 
   <script src="https://www.youtube.com/iframe_api"></script>
-  <script src="/static/app.js?v=2.0.1"></script>
+  <script src="/static/app.js?v=2.1"></script>
 </body>
 </html>

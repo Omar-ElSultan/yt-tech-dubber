@@ -1,4 +1,4 @@
-"""Frozen-safe filesystem path discovery and bundled binary PATH configuration."""
+"""Frozen-safe filesystem path discovery and bundled/managed binary PATH configuration."""
 
 from __future__ import annotations
 
@@ -9,7 +9,10 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-APP_FOLDER_NAME = "yt-tech-dubber"
+APP_DISPLAY_NAME = "Omar ElSultan dubber"
+APP_SLUG = "omar-elsultan-dubber"
+APP_VERSION = "2.1.0"
+APP_FOLDER_NAME = APP_DISPLAY_NAME
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -43,8 +46,19 @@ def get_web_dir() -> Path:
     return get_app_dir() / "web"
 
 
+def get_chrome_extension_dir() -> Path:
+    """Locate the bundled chrome_extension/ folder in both installed and dev layouts."""
+    app_ext = get_app_dir() / "chrome_extension"
+    if app_ext.exists():
+        return app_ext
+    bundle_ext = get_bundle_dir() / "chrome_extension"
+    if bundle_ext.exists():
+        return bundle_ext
+    return app_ext
+
+
 def _is_dir_writable(path: Path) -> bool:
-    probe = path / f".ytd_perm_{uuid.uuid4().hex}"
+    probe = path / f".oes_perm_{uuid.uuid4().hex}"
     try:
         path.mkdir(parents=True, exist_ok=True)
         probe.write_text("ok", encoding="utf-8")
@@ -56,21 +70,31 @@ def _is_dir_writable(path: Path) -> bool:
 
 
 def get_user_data_dir() -> Path:
-    """Return writable user data dir (portable next to .exe when writable, else %LOCALAPPDATA%)."""
+    """Return writable user data directory.
+
+    - Dev mode: repository root.
+    - Frozen portable mode (marker file `.portable` beside exe and writable): exe directory.
+    - Frozen installed mode (default): `%LOCALAPPDATA%\\Omar ElSultan dubber`.
+    """
     if not is_frozen():
         return _REPO_ROOT
 
     app_dir = get_app_dir()
-    if _is_dir_writable(app_dir):
+    if (app_dir / ".portable").exists() and _is_dir_writable(app_dir):
         return app_dir
 
     local_app_data = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
     if local_app_data:
-        fallback = Path(local_app_data) / APP_FOLDER_NAME
+        target = Path(local_app_data) / APP_FOLDER_NAME
     else:
-        fallback = Path.home() / f".{APP_FOLDER_NAME}"
-    fallback.mkdir(parents=True, exist_ok=True)
-    return fallback
+        target = Path.home() / f".{APP_SLUG}"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def get_managed_bin_dir() -> Path:
+    """Return the writable directory where auto-downloaded tools (ffmpeg/ffprobe) live."""
+    return get_user_data_dir() / "bin"
 
 
 def get_env_file_path() -> Path:
@@ -79,19 +103,25 @@ def get_env_file_path() -> Path:
 
 
 def get_default_output_dir() -> Path:
-    """Return the default outputs/ directory inside the writable user data directory."""
+    """Return the default exported media directory."""
+    if not is_frozen():
+        return _REPO_ROOT / "outputs"
+
+    videos_root = Path.home() / "Videos" / APP_FOLDER_NAME
+    if _is_dir_writable(videos_root):
+        return videos_root
     return get_user_data_dir() / "outputs"
 
 
 def get_log_file_path() -> Path:
     """Return the runtime log path used in windowed frozen builds."""
-    return get_user_data_dir() / "yt-tech-dubber.log"
+    return get_user_data_dir() / "omar-elsultan-dubber.log"
 
 
 def configure_bundled_binaries() -> list[Path]:
-    """Prepend bundled bin/ directories to PATH and load the active .env file."""
+    """Prepend managed and bundled bin/ directories to PATH and load the active .env file."""
     added: list[Path] = []
-    candidates = [get_app_dir() / "bin", get_bundle_dir() / "bin"]
+    candidates = [get_managed_bin_dir(), get_app_dir() / "bin", get_bundle_dir() / "bin"]
     seen: set[str] = set()
     existing_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
     existing_norm = {os.path.normcase(os.path.normpath(p)) for p in existing_parts}

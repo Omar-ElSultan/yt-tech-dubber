@@ -202,15 +202,14 @@ def _run_dubbing_stream(
 
 def build_app() -> gr.Blocks:
     """Construct the Gradio 6 application without starting a server."""
-    with gr.Blocks(title="yt-tech-dubber — Arabic Tech YouTube Dubbing") as demo:
+    with gr.Blocks(title="Omar ElSultan dubber — Arabic Tech YouTube Dubbing") as demo:
         gr.Markdown(
-            "# yt-tech-dubber\n"
+            "# Omar ElSultan dubber v2.1\n"
             "Convert English technical & AI YouTube videos into natural spoken Arabic podcast audio "
             "while keeping every English technical term intact.\n\n"
-            "> **yt-tech-dubber v2 Desktop Studio:** "
-            "Run `python desktop_app.py` (or double-click `start_desktop_app.bat`) "
+            "> **Desktop App:** Install `OmarElSultanDubber-v2.1-Setup.exe` or run `python desktop_app.py` "
             "for Live Synced Watching, multi-quality Download & Dub Merge (`MP4`/`MKV`/`WEBM`/`MP3`/`M4A`/`WAV`/`OPUS`), "
-            "Local Library, and Chrome Extension backend."
+            "Local Library, automatic tool installation, and Chrome Extension backend."
         )
         provider_badge = gr.Markdown(_configured_providers_badge())
 
