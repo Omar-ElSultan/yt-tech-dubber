@@ -20,7 +20,6 @@ from src.llm_router import (
 from src.models import (
     ArabicStyle,
     DEFAULT_SPEECH_RATE_PCT,
-    DEFAULT_VOICE_ID,
     DubbingMode,
     DubbingOutput,
     DubbingRequest,
@@ -29,9 +28,10 @@ from src.models import (
     PipelineStage,
     ProgressUpdate,
     ProviderName,
+    TTSEngine,
 )
 from src.pipeline import DubbingPipeline
-from src.tts import format_speech_rate, list_voice_choices
+from src.tts import default_voice_for_env, format_speech_rate, list_voice_choices
 
 APP_CSS = """
 .arabic-script textarea {
@@ -66,6 +66,12 @@ _MODE_CHOICES: list[tuple[str, str]] = [
 _STYLE_CHOICES: list[tuple[str, str]] = [
     ("Egyptian Tech Arabic (عامية مصرية منظمة)", ArabicStyle.EGYPTIAN.value),
     ("Clean Modern Standard Arabic (فصحى بسيطة)", ArabicStyle.MSA.value),
+]
+
+_TTS_ENGINE_CHOICES: list[tuple[str, str]] = [
+    ("Auto — Gemini Studio TTS (Egyptian/MSA) -> Edge Fallback", TTSEngine.AUTO.value),
+    ("Gemini Native TTS (Best Egyptian Arabic + English Terms)", TTSEngine.GEMINI.value),
+    ("Edge TTS (Free, No Key Required — Best with MSA)", TTSEngine.EDGE.value),
 ]
 
 
@@ -114,6 +120,7 @@ def _run_dubbing_stream(
     provider: str,
     mode: str,
     style: str,
+    tts_engine: str,
     voice: str,
     speed_pct: int,
     progress: gr.Progress = gr.Progress(),
@@ -129,6 +136,7 @@ def _run_dubbing_stream(
         provider=ProviderName(provider),
         mode=DubbingMode(mode),
         style=ArabicStyle(style),
+        tts_engine=TTSEngine(tts_engine),
         voice=voice,
         rate=rate_str,
         output_dir=Path("outputs"),
@@ -224,10 +232,15 @@ def build_app() -> gr.Blocks:
                     choices=_STYLE_CHOICES,
                     value=ArabicStyle.EGYPTIAN.value,
                 )
+                tts_engine_dropdown = gr.Dropdown(
+                    label="TTS Voice Engine",
+                    choices=_TTS_ENGINE_CHOICES,
+                    value=TTSEngine.AUTO.value,
+                )
                 voice_dropdown = gr.Dropdown(
-                    label="Arabic Neural Voice (edge-tts)",
+                    label="Arabic Neural Voice",
                     choices=list_voice_choices(),
-                    value=DEFAULT_VOICE_ID,
+                    value=default_voice_for_env(),
                 )
                 speed_slider = gr.Slider(
                     label="Speech Speed (%)",
@@ -276,6 +289,7 @@ def build_app() -> gr.Blocks:
                 provider_dropdown,
                 mode_radio,
                 style_radio,
+                tts_engine_dropdown,
                 voice_dropdown,
                 speed_slider,
             ],

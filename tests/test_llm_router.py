@@ -41,7 +41,7 @@ def test_router_config_from_env_reads_all_providers_including_nvidia_freeai_and_
         ProviderName.FREEAI,
         ProviderName.CUSTOM,
     ]
-    assert cfg.gemini_model == "gemini-2.5-flash"
+    assert cfg.gemini_model == "gemini-3.5-flash-lite"
     assert cfg.groq_model == "llama-3.3-70b-versatile"
     assert cfg.nvidia_model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
     assert cfg.openrouter_model == "nvidia/nemotron-3.5-lightning:free"

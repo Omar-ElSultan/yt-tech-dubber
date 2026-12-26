@@ -19,7 +19,7 @@ PROVIDER_PRIORITY: tuple[ProviderName, ...] = (
     ProviderName.CUSTOM,
 )
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3.5-lightning:free"
 DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
@@ -203,7 +203,10 @@ class GeminiProvider:
         if self._client is None:
             from google import genai
 
-            self._client = genai.Client(api_key=self._api_key)
+            self._client = genai.Client(
+                api_key=self._api_key,
+                http_options={"api_version": "v1beta"},
+            )
         return self._client
 
     def generate(self, system_prompt: str, user_prompt: str) -> str:

@@ -1,7 +1,7 @@
 """Core domain models for yt-tech-dubber.
 
 Vocabulary follows GLOSSARY.md:
-SourceVideo, DubbingMode, ArabicStyle, ProviderName, VoicePreset,
+SourceVideo, DubbingMode, ArabicStyle, ProviderName, TTSEngine, VoicePreset,
 PipelineStage, ProviderFailure, TranslationResult, ProgressUpdate,
 DubbingRequest, DubbingOutput.
 """
@@ -39,6 +39,14 @@ class ProviderName(str, Enum):
     CUSTOM = "custom"
 
 
+class TTSEngine(str, Enum):
+    """Speech synthesis engine selection."""
+
+    AUTO = "auto"
+    GEMINI = "gemini"
+    EDGE = "edge"
+
+
 class PipelineStage(str, Enum):
     """Lifecycle stage emitted by the dubbing pipeline."""
 
@@ -51,35 +59,80 @@ class PipelineStage(str, Enum):
 
 @dataclass(frozen=True)
 class VoicePreset:
-    """Curated edge-tts Arabic neural voice configuration."""
+    """Curated Arabic neural voice configuration (Gemini Native TTS or edge-tts)."""
 
     voice_id: str
     label: str
+    engine: TTSEngine = TTSEngine.EDGE
 
 
-DEFAULT_VOICE_ID = "ar-EG-ShakirNeural"
+DEFAULT_GEMINI_VOICE_ID = "Charon"
+DEFAULT_EDGE_VOICE_ID = "ar-EG-ShakirNeural"
+DEFAULT_VOICE_ID = DEFAULT_EDGE_VOICE_ID
 DEFAULT_SPEECH_RATE_PCT = 5
 DEFAULT_SPEECH_RATE = "+5%"
 MIN_SPEECH_RATE_PCT = -10
 MAX_SPEECH_RATE_PCT = 30
 
-VOICE_PRESETS: dict[str, VoicePreset] = {
+GEMINI_VOICE_PRESETS: dict[str, VoicePreset] = {
+    "Charon": VoicePreset(
+        voice_id="Charon",
+        label="Gemini Studio — Charon (Egyptian/Arabic Male — Recommended)",
+        engine=TTSEngine.GEMINI,
+    ),
+    "Orus": VoicePreset(
+        voice_id="Orus",
+        label="Gemini Studio — Orus (Warm Male Narrator)",
+        engine=TTSEngine.GEMINI,
+    ),
+    "Puck": VoicePreset(
+        voice_id="Puck",
+        label="Gemini Studio — Puck (Energetic Male Podcaster)",
+        engine=TTSEngine.GEMINI,
+    ),
+    "Kore": VoicePreset(
+        voice_id="Kore",
+        label="Gemini Studio — Kore (Clear Female Host)",
+        engine=TTSEngine.GEMINI,
+    ),
+    "Aoede": VoicePreset(
+        voice_id="Aoede",
+        label="Gemini Studio — Aoede (Warm Female Narrator)",
+        engine=TTSEngine.GEMINI,
+    ),
+}
+
+EDGE_VOICE_PRESETS: dict[str, VoicePreset] = {
     "ar-EG-ShakirNeural": VoicePreset(
         voice_id="ar-EG-ShakirNeural",
-        label="Egyptian Male — Shakir (ar-EG-ShakirNeural)",
+        label="Edge TTS — Shakir (ar-EG-ShakirNeural)",
+        engine=TTSEngine.EDGE,
     ),
     "ar-EG-SalmaNeural": VoicePreset(
         voice_id="ar-EG-SalmaNeural",
-        label="Egyptian Female — Salma (ar-EG-SalmaNeural)",
+        label="Edge TTS — Salma (ar-EG-SalmaNeural)",
+        engine=TTSEngine.EDGE,
     ),
     "ar-SA-HamedNeural": VoicePreset(
         voice_id="ar-SA-HamedNeural",
-        label="MSA Male — Hamed (ar-SA-HamedNeural)",
+        label="Edge TTS — Hamed MSA (ar-SA-HamedNeural)",
+        engine=TTSEngine.EDGE,
+    ),
+    "ar-AE-HamdanNeural": VoicePreset(
+        voice_id="ar-AE-HamdanNeural",
+        label="Edge TTS — Hamdan MSA (ar-AE-HamdanNeural)",
+        engine=TTSEngine.EDGE,
     ),
     "ar-SA-ZariyahNeural": VoicePreset(
         voice_id="ar-SA-ZariyahNeural",
-        label="MSA Female — Zariyah (ar-SA-ZariyahNeural)",
+        label="Edge TTS — Zariyah MSA (ar-SA-ZariyahNeural)",
+        engine=TTSEngine.EDGE,
     ),
+}
+
+VOICE_PRESETS: dict[str, VoicePreset] = {
+    **GEMINI_VOICE_PRESETS,
+    **EDGE_VOICE_PRESETS,
 }
 
 
@@ -129,7 +182,8 @@ class DubbingRequest:
     provider: ProviderName = ProviderName.AUTO
     mode: DubbingMode = DubbingMode.FULL
     style: ArabicStyle = ArabicStyle.EGYPTIAN
-    voice: str = DEFAULT_VOICE_ID
+    tts_engine: TTSEngine = TTSEngine.AUTO
+    voice: str = DEFAULT_GEMINI_VOICE_ID
     rate: int | str = DEFAULT_SPEECH_RATE
     output_dir: Path = Path("outputs")
     max_chunk_chars: int = 6000

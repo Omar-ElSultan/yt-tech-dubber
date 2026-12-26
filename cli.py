@@ -10,15 +10,15 @@ from typing import Sequence
 from src.models import (
     ArabicStyle,
     DEFAULT_SPEECH_RATE,
-    DEFAULT_VOICE_ID,
     DubbingMode,
     DubbingRequest,
     ProgressUpdate,
     ProviderName,
+    TTSEngine,
     VOICE_PRESETS,
 )
 from src.pipeline import DubbingPipeline
-from src.tts import format_speech_rate
+from src.tts import default_voice_for_env, format_speech_rate
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -51,9 +51,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Arabic style / dialect: egyptian (عامية مصرية منظمة) or msa (فصحى بسيطة).",
     )
     parser.add_argument(
+        "--tts-engine",
+        choices=[e.value for e in TTSEngine],
+        default=TTSEngine.AUTO.value,
+        help="TTS engine: auto (Gemini Studio -> Edge fallback), gemini, or edge. Default: auto.",
+    )
+    parser.add_argument(
         "--voice",
-        default=DEFAULT_VOICE_ID,
-        help=f"edge-tts Arabic voice ID. Presets: {', '.join(VOICE_PRESETS.keys())}. Default: {DEFAULT_VOICE_ID}.",
+        default=None,
+        help=f"Voice ID (Gemini: Charon/Orus/Puck/Kore/Aoede; Edge: ar-EG-*/ar-SA-*/ar-AE-*). Available: {', '.join(VOICE_PRESETS.keys())}.",
     )
     parser.add_argument(
         "--rate",
@@ -84,7 +90,8 @@ def parse_request(argv: Sequence[str] | None = None) -> DubbingRequest:
         provider=ProviderName(args.provider),
         mode=DubbingMode(args.mode),
         style=ArabicStyle(args.style),
-        voice=args.voice,
+        tts_engine=TTSEngine(args.tts_engine),
+        voice=args.voice or default_voice_for_env(),
         rate=format_speech_rate(args.rate),
         output_dir=args.output_dir,
         max_chunk_chars=args.max_chunk_chars,

@@ -113,6 +113,7 @@ def test_gradio_stream_yields_progress_and_final_outputs(tmp_path: Path, monkeyp
             provider="auto",
             mode="full",
             style="egyptian",
+            tts_engine="auto",
             voice="ar-EG-ShakirNeural",
             speed_pct=5,
             progress=fake_progress,  # type: ignore[arg-type]
@@ -138,6 +139,7 @@ def test_gradio_stream_raises_error_on_blank_url() -> None:
                 provider="auto",
                 mode="full",
                 style="egyptian",
+                tts_engine="auto",
                 voice="ar-EG-ShakirNeural",
                 speed_pct=5,
                 progress=lambda *_a, **_k: None,  # type: ignore[arg-type]

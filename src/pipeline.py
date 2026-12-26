@@ -102,11 +102,13 @@ class DubbingPipeline:
         transcript_api_cls: Any = None,
         http_get_json: Callable[[str, float], dict[str, Any]] | None = None,
         communicator_factory: Callable[..., Any] | None = None,
+        gemini_tts_client: Any = None,
     ) -> None:
         self._router = router
         self._transcript_api_cls = transcript_api_cls
         self._http_get_json = http_get_json
         self._communicator_factory = communicator_factory
+        self._gemini_tts_client = gemini_tts_client
 
     def _get_router(self) -> LLMRouter:
         if self._router is None:
@@ -173,7 +175,7 @@ class DubbingPipeline:
         # 3. Generating Audio
         _emit(
             PipelineStage.SYNTHESIZING,
-            f"Generating Arabic MP3 audio with {request.voice} ({request.rate})...",
+            f"Generating Arabic MP3 audio ({request.tts_engine.value}: {request.voice}, {request.rate})...",
             0.85,
         )
         script_path, audio_path = save_dubbing_output(
@@ -183,7 +185,10 @@ class DubbingPipeline:
             output_dir=request.output_dir,
             voice=request.voice,
             rate=request.rate,
+            tts_engine=request.tts_engine,
+            style=request.style,
             communicator_factory=self._communicator_factory,
+            gemini_client=self._gemini_tts_client,
         )
 
         _emit(

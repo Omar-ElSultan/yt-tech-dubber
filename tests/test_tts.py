@@ -6,12 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from src.models import DEFAULT_VOICE_ID, VOICE_PRESETS
+from types import SimpleNamespace
+
+from src.models import DEFAULT_VOICE_ID, EDGE_VOICE_PRESETS, GEMINI_VOICE_PRESETS, TTSEngine, VOICE_PRESETS
 from src.tts import (
     build_output_paths,
     format_speech_rate,
     save_dubbing_output,
     synthesize_speech,
+    synthesize_speech_gemini,
 )
 
 
@@ -39,14 +42,68 @@ def test_format_speech_rate_rejects_out_of_range_or_malformed(bad_rate: int | st
         format_speech_rate(bad_rate)
 
 
-def test_voice_presets_include_all_four_required_arabic_neural_voices() -> None:
+def test_voice_presets_include_all_required_edge_and_gemini_voices() -> None:
     assert DEFAULT_VOICE_ID == "ar-EG-ShakirNeural"
-    assert set(VOICE_PRESETS.keys()) == {
+    assert {
         "ar-EG-ShakirNeural",
         "ar-EG-SalmaNeural",
         "ar-SA-HamedNeural",
         "ar-SA-ZariyahNeural",
-    }
+    }.issubset(EDGE_VOICE_PRESETS.keys())
+    assert {"Charon", "Orus", "Puck", "Kore", "Aoede"}.issubset(GEMINI_VOICE_PRESETS.keys())
+    assert set(VOICE_PRESETS.keys()) == set(GEMINI_VOICE_PRESETS.keys()) | set(EDGE_VOICE_PRESETS.keys())
+
+
+def test_synthesize_speech_gemini_encodes_pcm_and_sets_ar_eg_language(tmp_path: Path) -> None:
+    captured_calls: list[dict] = []
+    # 0.1s of 24kHz 16-bit mono silence PCM (4800 bytes)
+    fake_pcm = b"\x00\x00" * 2400
+
+    class StubModels:
+        def generate_content(self, **kwargs):
+            captured_calls.append(kwargs)
+            part = SimpleNamespace(inline_data=SimpleNamespace(data=fake_pcm))
+            cand = SimpleNamespace(content=SimpleNamespace(parts=[part]))
+            return SimpleNamespace(candidates=[cand])
+
+    out = synthesize_speech_gemini(
+        "النهارده هنتكلم عن Google Antigravity و MCP.",
+        tmp_path / "gemini_out.mp3",
+        voice="Charon",
+        rate="+5%",
+        client=SimpleNamespace(models=StubModels()),
+    )
+
+    assert out.exists()
+    assert out.stat().st_size > 0
+    assert captured_calls[0]["config"].speech_config.language_code == "ar-EG"
+    assert (
+        captured_calls[0]["config"].speech_config.voice_config.prebuilt_voice_config.voice_name
+        == "Charon"
+    )
+
+
+def test_synthesize_speech_auto_falls_back_to_edge_when_gemini_fails(tmp_path: Path) -> None:
+    class FailingModels:
+        def generate_content(self, **kwargs):
+            raise RuntimeError("503 unavailable")
+
+    class FallbackEdge:
+        def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
+            pass
+
+        def save_sync(self, path: str) -> None:
+            Path(path).write_bytes(b"EDGE-FALLBACK-MP3")
+
+    out = synthesize_speech(
+        "شرح سريع عن RAG.",
+        tmp_path / "fallback.mp3",
+        voice="Charon",
+        tts_engine=TTSEngine.AUTO,
+        gemini_client=SimpleNamespace(models=FailingModels()),
+        communicator_factory=FallbackEdge,
+    )
+    assert out.read_bytes() == b"EDGE-FALLBACK-MP3"
 
 
 def test_build_output_paths_creates_windows_safe_names_with_title_and_id(tmp_path: Path) -> None:
