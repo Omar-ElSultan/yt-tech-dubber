@@ -28,23 +28,17 @@ class ArabicStyle(str, Enum):
 
 
 class ProviderName(str, Enum):
-    """Supported AI Provider identifiers."""
+    """Supported AI Provider identifiers (Google AI Studio only)."""
 
     AUTO = "auto"
     GEMINI = "gemini"
-    GROQ = "groq"
-    NVIDIA = "nvidia"
-    OPENROUTER = "openrouter"
-    FREEAI = "freeai"
-    CUSTOM = "custom"
 
 
 class TTSEngine(str, Enum):
-    """Speech synthesis engine selection."""
+    """Speech synthesis engine selection (Google AI Studio Gemini Native TTS only)."""
 
     AUTO = "auto"
     GEMINI = "gemini"
-    EDGE = "edge"
 
 
 class PipelineStage(str, Enum):
@@ -59,16 +53,15 @@ class PipelineStage(str, Enum):
 
 @dataclass(frozen=True)
 class VoicePreset:
-    """Curated Arabic neural voice configuration (Gemini Native TTS or edge-tts)."""
+    """Curated Arabic neural voice configuration (Google AI Studio Gemini Native TTS)."""
 
     voice_id: str
     label: str
-    engine: TTSEngine = TTSEngine.EDGE
+    engine: TTSEngine = TTSEngine.GEMINI
 
 
 DEFAULT_GEMINI_VOICE_ID = "Charon"
-DEFAULT_EDGE_VOICE_ID = "ar-EG-ShakirNeural"
-DEFAULT_VOICE_ID = DEFAULT_EDGE_VOICE_ID
+DEFAULT_VOICE_ID = DEFAULT_GEMINI_VOICE_ID
 DEFAULT_SPEECH_RATE_PCT = 5
 DEFAULT_SPEECH_RATE = "+5%"
 MIN_SPEECH_RATE_PCT = -10
@@ -102,38 +95,7 @@ GEMINI_VOICE_PRESETS: dict[str, VoicePreset] = {
     ),
 }
 
-EDGE_VOICE_PRESETS: dict[str, VoicePreset] = {
-    "ar-EG-ShakirNeural": VoicePreset(
-        voice_id="ar-EG-ShakirNeural",
-        label="Edge TTS — Shakir (ar-EG-ShakirNeural)",
-        engine=TTSEngine.EDGE,
-    ),
-    "ar-EG-SalmaNeural": VoicePreset(
-        voice_id="ar-EG-SalmaNeural",
-        label="Edge TTS — Salma (ar-EG-SalmaNeural)",
-        engine=TTSEngine.EDGE,
-    ),
-    "ar-SA-HamedNeural": VoicePreset(
-        voice_id="ar-SA-HamedNeural",
-        label="Edge TTS — Hamed MSA (ar-SA-HamedNeural)",
-        engine=TTSEngine.EDGE,
-    ),
-    "ar-AE-HamdanNeural": VoicePreset(
-        voice_id="ar-AE-HamdanNeural",
-        label="Edge TTS — Hamdan MSA (ar-AE-HamdanNeural)",
-        engine=TTSEngine.EDGE,
-    ),
-    "ar-SA-ZariyahNeural": VoicePreset(
-        voice_id="ar-SA-ZariyahNeural",
-        label="Edge TTS — Zariyah MSA (ar-SA-ZariyahNeural)",
-        engine=TTSEngine.EDGE,
-    ),
-}
-
-VOICE_PRESETS: dict[str, VoicePreset] = {
-    **GEMINI_VOICE_PRESETS,
-    **EDGE_VOICE_PRESETS,
-}
+VOICE_PRESETS: dict[str, VoicePreset] = dict(GEMINI_VOICE_PRESETS)
 
 
 @dataclass(frozen=True)
@@ -179,10 +141,10 @@ class DubbingRequest:
     """User parameters for a dubbing run."""
 
     url: str
-    provider: ProviderName = ProviderName.AUTO
+    provider: ProviderName = ProviderName.GEMINI
     mode: DubbingMode = DubbingMode.FULL
     style: ArabicStyle = ArabicStyle.EGYPTIAN
-    tts_engine: TTSEngine = TTSEngine.AUTO
+    tts_engine: TTSEngine = TTSEngine.GEMINI
     voice: str = DEFAULT_GEMINI_VOICE_ID
     rate: int | str = DEFAULT_SPEECH_RATE
     output_dir: Path = Path("outputs")

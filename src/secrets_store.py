@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import os
+import re
 import sys
 import threading
 import uuid
@@ -21,14 +22,16 @@ _FERNET_KEY_FILENAME = ".secrets_key"
 _FERNET_KEY_LOCK = threading.Lock()
 _REPORTED_CORRUPT_KEYS: set[tuple[str, str]] = set()
 
+GEMINI_KEY_ENV_VARS: tuple[str, ...] = (
+    "GEMINI_API_KEY",
+    "GEMINI_API_KEY_2",
+    "GEMINI_API_KEY_3",
+)
+
 SECRET_ENV_VARS: frozenset[str] = frozenset(
     {
-        "GEMINI_API_KEY",
-        "GROQ_API_KEY",
-        "NVIDIA_API_KEY",
-        "OPENROUTER_API_KEY",
-        "FREEAI_API_KEY",
-        "CUSTOM_OPENAI_API_KEY",
+        *GEMINI_KEY_ENV_VARS,
+        "GEMINI_API_KEYS",
     }
 )
 
@@ -283,19 +286,45 @@ def update_encrypted_env_file(
         val = str(raw_val or "").strip()
         if not val:
             return ""
+        if var_name == "GEMINI_API_KEYS":
+            val = ",".join(part.strip() for part in re.split(r"[,\r\n]+", val) if part.strip())
         if var_name in secret_keys:
             return encrypt_secret(val, key_dir=effective_key_dir)
         return val
 
     seen_keys: set[str] = set()
     new_lines: list[str] = []
-    for line in lines:
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        idx += 1
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or "=" not in line:
             new_lines.append(line)
             continue
         key_part, existing_raw = line.split("=", 1)
         key_name = key_part.strip()
+
+        # Consume multiline quoted values (e.g. GEMINI_API_KEYS="key1\nkey2") as one logical entry
+        raw_val_buf = existing_raw.strip()
+        if raw_val_buf and raw_val_buf[0] in ('"', "'"):
+            quote_char = raw_val_buf[0]
+            if len(raw_val_buf) == 1 or not raw_val_buf.endswith(quote_char):
+                parts = [raw_val_buf[1:]]
+                while idx < len(lines):
+                    cont = lines[idx]
+                    idx += 1
+                    cont_stripped = cont.strip()
+                    if cont_stripped.endswith(quote_char):
+                        parts.append(cont_stripped[:-1])
+                        break
+                    parts.append(cont_stripped)
+                existing_val = "\n".join(parts).strip()
+            else:
+                existing_val = raw_val_buf[1:-1].strip()
+        else:
+            existing_val = raw_val_buf
+
         if key_name in clears:
             continue
         if key_name in updates:
@@ -303,8 +332,7 @@ def update_encrypted_env_file(
             new_lines.append(f"{key_name}={encoded}")
             seen_keys.add(key_name)
             continue
-        # Upgrade any existing plaintext secret line while rewriting .env
-        existing_val = existing_raw.strip().strip('"').strip("'")
+        # Upgrade any existing plaintext secret entry while rewriting .env
         if key_name in secret_keys and existing_val and not is_encrypted_value(existing_val):
             new_lines.append(f"{key_name}={_encode_value(key_name, existing_val)}")
             continue
@@ -393,3 +421,40 @@ def load_app_env(
             pass
 
     return loaded
+
+
+def get_gemini_api_keys(
+    env: Mapping[str, str] | None = None,
+    *,
+    load_env: bool = True,
+) -> list[str]:
+    """Return deduplicated Google AI Studio API keys from slots 1..3 and GEMINI_API_KEYS."""
+    if load_env and env is None:
+        load_app_env(override=False)
+    source = env if env is not None else os.environ
+
+    raw_candidates: list[str] = []
+    for var in GEMINI_KEY_ENV_VARS:
+        val = (source.get(var) or "").strip()
+        if val:
+            raw_candidates.append(val)
+
+    bulk = (source.get("GEMINI_API_KEYS") or "").strip()
+    if bulk:
+        for part in re.split(r"[,\r\n]+", bulk):
+            cleaned = part.strip()
+            if cleaned:
+                raw_candidates.append(cleaned)
+
+    keys: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        try:
+            plain = decrypt_secret(raw) if is_encrypted_value(raw) else raw
+        except ValueError:
+            continue
+        plain = plain.strip()
+        if plain and plain not in seen:
+            seen.add(plain)
+            keys.append(plain)
+    return keys

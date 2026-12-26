@@ -2,7 +2,6 @@ const DEFAULTS = {
   serverUrl: "http://127.0.0.1:8765",
   style: "egyptian",
   voice: "",
-  provider: "auto",
   rate: "+5%",
   duckVolume: 12,
   showSubtitles: true,
@@ -28,9 +27,10 @@ async function checkServer(serverUrl, selectedVoice) {
   });
 
   if (resp.ok && resp.data) {
-    const chain = (resp.data.configured_providers || []).join(" / ") || "غير مهيأ";
+    const keyCount = Number(resp.data.configured_key_count || 0);
+    const keyText = keyCount > 0 ? `Google AI Studio — ${keyCount} مفاتيح` : "غير مهيأ";
     box.className = "status-box ok";
-    statusText.textContent = `متصل (${chain})`;
+    statusText.textContent = `متصل (${keyText})`;
 
     const sel = $("voice");
     if (Array.isArray(resp.data.voices) && resp.data.voices.length) {
@@ -48,8 +48,7 @@ async function checkServer(serverUrl, selectedVoice) {
           .replace(" (Warm Male Narrator)", " (Male)")
           .replace(" (Energetic Male Podcaster)", " (Male)")
           .replace(" (Clear Female Host)", " (Female)")
-          .replace(" (Warm Female Narrator)", " (Female)")
-          .replace("Edge TTS — ", "Edge - ");
+          .replace(" (Warm Female Narrator)", " (Female)");
         if (v.id === selectedVoice) opt.selected = true;
         sel.appendChild(opt);
       }
@@ -64,7 +63,6 @@ async function init() {
   const cfg = { ...DEFAULTS, ...(await chrome.storage.local.get(DEFAULTS)) };
   $("serverUrl").value = cfg.serverUrl;
   $("style").value = cfg.style;
-  $("provider").value = cfg.provider;
   $("duckVolume").value = String(cfg.duckVolume);
   $("duckVal").textContent = `${cfg.duckVolume}%`;
   $("showSubtitles").checked = Boolean(cfg.showSubtitles);
@@ -77,7 +75,6 @@ async function init() {
       serverUrl: ($("serverUrl").value.trim() || DEFAULTS.serverUrl).replace(/\/+$/, ""),
       style: $("style").value,
       voice: $("voice").value,
-      provider: $("provider").value,
       duckVolume: Number($("duckVolume").value),
       showSubtitles: $("showSubtitles").checked,
     };
@@ -87,7 +84,7 @@ async function init() {
     showSaved();
   };
 
-  for (const id of ["style", "voice", "provider", "showSubtitles"]) {
+  for (const id of ["style", "voice", "showSubtitles"]) {
     $(id).addEventListener("change", save);
   }
   $("duckVolume").addEventListener("input", save);

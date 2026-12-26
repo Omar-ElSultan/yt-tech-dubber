@@ -297,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
             server = uvicorn.Server(config)
             server_thread = threading.Thread(target=server.run, name="yt-dubber-server", daemon=True)
             server_thread.start()
-            if not _wait_for_server(client_host, port, timeout=15.0):
+            if not _wait_for_server(client_host, port, timeout=45.0):
                 raise RuntimeError(f"Timed out waiting for Studio server on http://{client_host}:{port}")
 
         url = f"http://{client_host}:{port}"

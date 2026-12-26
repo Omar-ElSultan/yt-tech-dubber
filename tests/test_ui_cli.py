@@ -1,4 +1,4 @@
-"""Smoke and behavior tests for the CLI and Gradio 6 Web UI."""
+"""Smoke and behavior tests for the CLI and Gradio 6 Web UI (Google AI Studio only)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from cli import parse_request
 from src.llm_router import LLMRouter
 from src.models import ArabicStyle, DubbingMode, ProviderName
 from src.pipeline import DubbingPipeline
-from tests.conftest import FakeCommunicate, FakeProvider, FakeSnippet
+from tests.conftest import FakeGeminiTTSClient, FakeProvider, FakeSnippet
 
 
 def _make_stub_pipeline() -> DubbingPipeline:
@@ -24,16 +24,16 @@ def _make_stub_pipeline() -> DubbingPipeline:
     return DubbingPipeline(
         router=LLMRouter(
             providers={
-                "groq": FakeProvider(
-                    "groq",
-                    "llama-3.3-70b-versatile",
+                "gemini": FakeProvider(
+                    "gemini",
+                    "gemini-3.5-flash-lite",
                     ["شرح مبسط عن Prompt و RAG."],
                 )
             }
         ),
         transcript_api_cls=FakeApi,
         http_get_json=lambda url, timeout: {"title": "Prompt RAG"},
-        communicator_factory=FakeCommunicate,
+        gemini_tts_client=FakeGeminiTTSClient(),
     )
 
 
@@ -42,21 +42,21 @@ def test_cli_parse_request_accepts_dialect_alias_and_normalizes_rate() -> None:
         [
             "https://youtu.be/dQw4w9WgXcQ",
             "--provider",
-            "groq",
+            "gemini",
             "--mode",
             "summary",
             "--dialect",
             "msa",
             "--voice",
-            "ar-SA-HamedNeural",
+            "Kore",
             "--rate",
             "10%",
         ]
     )
-    assert req.provider == ProviderName.GROQ
+    assert req.provider == ProviderName.GEMINI
     assert req.mode == DubbingMode.SUMMARY
     assert req.style == ArabicStyle.MSA
-    assert req.voice == "ar-SA-HamedNeural"
+    assert req.voice == "Kore"
     assert req.rate == "+10%"
 
 
@@ -110,11 +110,11 @@ def test_gradio_stream_yields_progress_and_final_outputs(tmp_path: Path, monkeyp
     updates = list(
         _run_dubbing_stream(
             url="https://youtu.be/dQw4w9WgXcQ",
-            provider="auto",
+            provider="gemini",
             mode="full",
             style="egyptian",
-            tts_engine="auto",
-            voice="ar-EG-ShakirNeural",
+            tts_engine="gemini",
+            voice="Charon",
             speed_pct=5,
             progress=fake_progress,  # type: ignore[arg-type]
             pipeline_factory=_make_stub_pipeline,
@@ -136,11 +136,11 @@ def test_gradio_stream_raises_error_on_blank_url() -> None:
         list(
             _run_dubbing_stream(
                 url="   ",
-                provider="auto",
+                provider="gemini",
                 mode="full",
                 style="egyptian",
-                tts_engine="auto",
-                voice="ar-EG-ShakirNeural",
+                tts_engine="gemini",
+                voice="Charon",
                 speed_pct=5,
                 progress=lambda *_a, **_k: None,  # type: ignore[arg-type]
             )

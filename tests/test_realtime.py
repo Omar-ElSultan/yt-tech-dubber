@@ -1,4 +1,4 @@
-"""Unit & integration tests for real-time synced YouTube dubbing, Live Server, and Chrome Extension."""
+"""Unit & integration tests for Google AI Studio real-time dubbing, window batching, and Chrome Extension."""
 
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ from src.models import ArabicStyle, ProviderName, SegmentStatus, TTSEngine, Tran
 from src.prompts import build_live_segment_prompts
 from src.realtime import LiveSessionManager
 from src.transcript import fetch_transcript_cues, group_cues_into_segments
-from src.tts import fit_audio_to_window, probe_audio_duration
+from src.tts import fit_audio_to_window, probe_audio_duration, reset_tts_runtime_state
+from tests.conftest import FakeGeminiTTSClient
 
 
 class _FakeV1TimedApi:
@@ -44,20 +45,6 @@ class _FakeStubAdapter(LLMProvider):
         if self._fail_once and self.calls == 1:
             raise ProviderRateLimitError("HTTP 429 rate limited")
         return f"**أهلاً** بيك في شرح AI Agents و MCP و Docker (call {self.calls})."
-
-
-class _FakeWavCommunicator:
-    """Writes a tiny valid 0.5s WAV file (saved to the requested path) with zero network."""
-
-    def __init__(self, text: str, voice: str, *, rate: str, counter: list[int]) -> None:
-        self.text = text
-        self.voice = voice
-        self.rate = rate
-        self._counter = counter
-
-    def save_sync(self, out_path: str) -> None:
-        self._counter.append(1)
-        Path(out_path).write_bytes(b"ID3" + b"\x00" * 12000)
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +107,7 @@ def test_probe_audio_duration_reads_wav_header(tmp_path: Path) -> None:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(24000)
-        wf.writeframes(b"\x00\x00" * 24000)  # exactly 1.0s
+        wf.writeframes(b"\x00\x00" * 24000)
 
     assert probe_audio_duration(wav_file) == pytest.approx(1.0, abs=0.02)
 
@@ -131,84 +118,79 @@ def test_fit_audio_to_window_skips_when_within_tolerance(tmp_path: Path) -> None
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(24000)
-        wf.writeframes(b"\x00\x00" * 24000)  # 1.0s
+        wf.writeframes(b"\x00\x00" * 24000)
 
     dur = fit_audio_to_window(wav_file, target_duration=2.0)
     assert dur == pytest.approx(1.0, abs=0.02)
 
 
 # ---------------------------------------------------------------------------
-# 3. LiveSessionManager rolling buffer, caching, and FastAPI server routes
+# 3. LiveSessionManager rolling buffer, caching, export batching & FastAPI routes
 # ---------------------------------------------------------------------------
 
 
-def test_live_session_dubs_caches_and_reuses_disk_cache(tmp_path: Path) -> None:
+def test_live_session_dubs_caches_rotates_keys_and_reuses_disk_cache(tmp_path: Path) -> None:
     tts_calls: list[int] = []
-    adapter_a = _FakeStubAdapter("gemini", fail_once_rate_limit=True)
-    adapter_b = _FakeStubAdapter("groq")
+    key1 = _FakeStubAdapter("gemini", fail_once_rate_limit=True)
+    key2 = _FakeStubAdapter("gemini_key2")
+    tts_client = FakeGeminiTTSClient(counter=tts_calls)
 
     manager = LiveSessionManager(
-        router_factory=lambda: LLMRouter({"gemini": adapter_a, "groq": adapter_b}),
+        router_factory=lambda: LLMRouter({"gemini": key1, "gemini_key2": key2}),
         transcript_api_cls=_FakeV1TimedApi,
         http_get_json=lambda _u, _t: {"title": "Live Agents Demo"},
-        communicator_factory=lambda text, voice, rate: _FakeWavCommunicator(
-            text, voice, rate=rate, counter=tts_calls
-        ),
+        gemini_tts_client=tts_client,
         cache_root=tmp_path / "cache",
         auto_fit_duration=False,
     )
     try:
         session = manager.create_or_get_session(
             url="https://youtu.be/dQw4w9WgXcQ",
-            provider=ProviderName.AUTO,
+            provider=ProviderName.GEMINI,
             style=ArabicStyle.EGYPTIAN,
-            tts_engine=TTSEngine.EDGE,
-            voice="ar-EG-ShakirNeural",
+            tts_engine=TTSEngine.GEMINI,
+            voice="Charon",
             rate="+5%",
         )
         seg0 = session.get_segment(0, timeout=15.0)
         assert seg0.index == 0
-        assert "**" not in seg0.arabic_text  # sanitized plain text
+        assert "**" not in seg0.arabic_text
         assert "AI Agents" in seg0.arabic_text
-        assert seg0.provider == "groq"  # recovered from gemini 429
+        assert seg0.provider == "gemini_key2"
         assert seg0.audio_path.exists()
 
-        # Deduplication: requesting same video/settings returns the same live session
         same_session = manager.create_or_get_session(
             url="https://youtu.be/dQw4w9WgXcQ",
-            provider=ProviderName.AUTO,
+            provider=ProviderName.GEMINI,
             style=ArabicStyle.EGYPTIAN,
-            tts_engine=TTSEngine.EDGE,
-            voice="ar-EG-ShakirNeural",
+            tts_engine=TTSEngine.GEMINI,
+            voice="Charon",
             rate="+5%",
         )
         assert same_session.session_id == session.session_id
 
-        # Ensure all segments in this small fixture are dubbed & flushed to disk before closing
         for idx in range(len(session.segments)):
             session.get_segment(idx, timeout=15.0)
 
         manager.close_all()
-        calls_before_reload = adapter_b.calls
+        calls_before_reload = key2.calls
         tts_before_reload = len(tts_calls)
 
         manager2 = LiveSessionManager(
-            router_factory=lambda: LLMRouter({"groq": adapter_b}),
+            router_factory=lambda: LLMRouter({"gemini_key2": key2}),
             transcript_api_cls=_FakeV1TimedApi,
             http_get_json=lambda _u, _t: {"title": "Live Agents Demo"},
-            communicator_factory=lambda text, voice, rate: _FakeWavCommunicator(
-                text, voice, rate=rate, counter=tts_calls
-            ),
+            gemini_tts_client=tts_client,
             cache_root=tmp_path / "cache",
             auto_fit_duration=False,
         )
         try:
             session2 = manager2.create_or_get_session(
                 url="https://youtu.be/dQw4w9WgXcQ",
-                provider=ProviderName.AUTO,
+                provider=ProviderName.GEMINI,
                 style=ArabicStyle.EGYPTIAN,
-                tts_engine=TTSEngine.EDGE,
-                voice="ar-EG-ShakirNeural",
+                tts_engine=TTSEngine.GEMINI,
+                voice="Charon",
                 rate="+5%",
             )
             for idx in range(len(session2.segments)):
@@ -216,11 +198,48 @@ def test_live_session_dubs_caches_and_reuses_disk_cache(tmp_path: Path) -> None:
                 assert cached_seg.audio_path.exists()
             assert session2.get_segment(0, timeout=5.0).arabic_text == seg0.arabic_text
             assert session2.status_snapshot()["segments"][0]["status"] == SegmentStatus.READY.value
-            assert adapter_b.calls == calls_before_reload
+            assert key2.calls == calls_before_reload
             assert len(tts_calls) == tts_before_reload
         finally:
             manager2.close_all()
     finally:
+        manager.close_all()
+
+
+def test_export_window_profile_batches_10_minute_video_and_persists_model_lock(
+    tmp_path: Path,
+) -> None:
+    reset_tts_runtime_state()
+    ten_min_cues = [
+        TranscriptCue(text=f"Sentence number {i} explains AI Agents.", start=i * 10.0, duration=10.0)
+        for i in range(60)
+    ]
+    tts_client = FakeGeminiTTSClient()
+    manager = LiveSessionManager(
+        router_factory=lambda: LLMRouter({"gemini": _FakeStubAdapter("gemini")}),
+        http_get_json=lambda _u, _t: {"title": "10 Min Batch"},
+        gemini_tts_client=tts_client,
+        cache_root=tmp_path / "export_cache",
+        auto_fit_duration=False,
+    )
+    try:
+        session = manager.create_or_get_session(
+            url="https://youtu.be/dQw4w9WgXcQ",
+            window_profile="export",
+            cues=ten_min_cues,
+            voice="Charon",
+        )
+        # 600s video with export batches (~95-125s) -> <= 7 requests instead of ~35
+        assert len(session.segments) <= 7
+        session.get_segment(0, timeout=15.0, lookahead=0)
+        lock_file = session.cache_dir / "voice_lock.json"
+        assert lock_file.exists()
+        lock_data = json.loads(lock_file.read_text(encoding="utf-8"))
+        assert lock_data["engine"] == "gemini"
+        assert lock_data["voice"] == "Charon"
+        assert lock_data["model"]
+    finally:
+        reset_tts_runtime_state()
         manager.close_all()
 
 
@@ -231,16 +250,13 @@ def test_fastapi_live_server_endpoints_end_to_end(tmp_path: Path) -> None:
         router_factory=lambda: LLMRouter({"gemini": adapter}),
         transcript_api_cls=_FakeV1TimedApi,
         http_get_json=lambda _u, _t: {"title": "MCP Deep Dive"},
-        communicator_factory=lambda text, voice, rate: _FakeWavCommunicator(
-            text, voice, rate=rate, counter=tts_calls
-        ),
+        gemini_tts_client=FakeGeminiTTSClient(counter=tts_calls),
         cache_root=tmp_path / "api_cache",
         auto_fit_duration=False,
     )
     app = create_live_app(manager=manager)
 
     with TestClient(app) as client:
-        # 1. Local Live Synced Player HTML + JS module
         home = client.get("/")
         assert home.status_code == 200
         assert "Live Synced Player" in home.text
@@ -250,27 +266,27 @@ def test_fastapi_live_server_endpoints_end_to_end(tmp_path: Path) -> None:
         app_js = client.get("/static/app.js")
         assert app_js.status_code == 200
         assert "cueVideoById" in app_js.text
-        assert "${seg.text}" not in app_js.text  # ensure no raw caption HTML interpolation
+        assert "${seg.text}" not in app_js.text
 
-        # 2. Health endpoint
         health = client.get("/api/health")
         assert health.status_code == 200
         hdata = health.json()
         assert hdata["status"] == "ok"
-        assert len(hdata["voices"]) >= 5
+        assert hdata["version"] == "2.2.0"
+        assert len(hdata["voices"]) == 5
 
-        # 3. Invalid URL -> 400
         bad = client.post("/api/sessions", json={"url": "https://example.com/not-youtube"})
         assert bad.status_code == 400
 
-        # 4. Create live session
+        # Legacy payloads (provider="groq", tts_engine="edge") coerce safely to gemini
         created = client.post(
             "/api/sessions",
             json={
                 "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "provider": "groq",
                 "style": "egyptian",
                 "tts_engine": "edge",
-                "voice": "ar-EG-ShakirNeural",
+                "voice": "Charon",
                 "rate": "+5%",
             },
         )
@@ -279,9 +295,8 @@ def test_fastapi_live_server_endpoints_end_to_end(tmp_path: Path) -> None:
         sid = sdata["session_id"]
         assert sdata["video_id"] == "dQw4w9WgXcQ"
         assert sdata["title"] == "MCP Deep Dive"
-        assert sdata["total_segments"] >= 2
+        assert sdata["total_segments"] >= 1
 
-        # 5. Fetch dubbed segment metadata + MP3 audio bytes
         seg_meta = client.get(f"/api/sessions/{sid}/segments/0")
         assert seg_meta.status_code == 200
         mdata = seg_meta.json()
@@ -293,24 +308,18 @@ def test_fastapi_live_server_endpoints_end_to_end(tmp_path: Path) -> None:
         assert audio_resp.headers["content-type"].startswith("audio/")
         assert len(audio_resp.content) > 100
 
-        # 6. Prefetch & status endpoints
-        pf = client.post(f"/api/sessions/{sid}/prefetch?start_index=1&count=2")
-        assert pf.status_code == 200
-        assert 1 in pf.json()["queued"]
-
         status = client.get(f"/api/sessions/{sid}/status")
         assert status.status_code == 200
         assert status.json()["ready_segments"] >= 1
 
-        # 7. Client-supplied browser cues bypass youtube-transcript-api (Chrome Extension anti-IP-block path)
         browser_sess = client.post(
             "/api/sessions",
             json={
                 "url": "https://youtu.be/kS_BTQhGmbM",
                 "title": "Browser Extracted Video",
                 "style": "egyptian",
-                "tts_engine": "edge",
-                "voice": "ar-EG-ShakirNeural",
+                "tts_engine": "gemini",
+                "voice": "Charon",
                 "cues": [
                     {"text": "Hello from browser extracted AI Agent captions.", "start": 0.0, "duration": 6.0},
                     {"text": "This works even when Python IP is rate limited.", "start": 6.0, "duration": 6.0},
@@ -324,11 +333,6 @@ def test_fastapi_live_server_endpoints_end_to_end(tmp_path: Path) -> None:
         assert "AI Agent" in bdata["segments"][0]["text"]
 
 
-# ---------------------------------------------------------------------------
-# 4. Chrome Extension Manifest V3 asset integrity check
-# ---------------------------------------------------------------------------
-
-
 def test_chrome_extension_manifest_and_assets_are_valid() -> None:
     ext_dir = Path(__file__).resolve().parent.parent / "chrome_extension"
     manifest_path = ext_dir / "manifest.json"
@@ -336,6 +340,7 @@ def test_chrome_extension_manifest_and_assets_are_valid() -> None:
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
+    assert manifest["version"] == "2.2.0"
     assert (ext_dir / manifest["background"]["service_worker"]).exists()
     assert (ext_dir / manifest["action"]["default_popup"]).exists()
 
@@ -349,125 +354,3 @@ def test_chrome_extension_manifest_and_assets_are_valid() -> None:
         icon_file = ext_dir / icon_rel
         assert icon_file.exists()
         assert icon_file.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-
-
-def test_live_session_locks_edge_voice_after_failover_and_never_flips_back(tmp_path: Path) -> None:
-    calls: list[tuple[int, str]] = []
-    call_counter = {"n": 0}
-
-    class _ThreeSegApi:
-        def fetch(self, video_id: str, languages: list[str] | None = None) -> list[Any]:
-            return [
-                TranscriptCue(text="Segment one explains AI Agents clearly.", start=0.0, duration=15.0),
-                TranscriptCue(text="Segment two covers MCP workflows.", start=15.0, duration=15.0),
-                TranscriptCue(text="Segment three deploys with Docker.", start=30.0, duration=15.0),
-            ]
-
-    def _recording_comm(text: str, voice: str, *, rate: str = "+0%"):
-        call_counter["n"] += 1
-        idx = call_counter["n"]
-        calls.append((idx, voice))
-
-        class _Comm:
-            async def stream(self):
-                # Only Shakir fails; Hamdan succeeds immediately on segment 0
-                if voice == "ar-EG-ShakirNeural":
-                    raise RuntimeError("close code 1006")
-                yield {"type": "audio", "data": b"ID3" + b"\x00" * 512}
-
-        return _Comm()
-
-    manager = LiveSessionManager(
-        router_factory=lambda: LLMRouter({"gemini": _FakeStubAdapter("gemini")}),
-        transcript_api_cls=_ThreeSegApi,
-        http_get_json=lambda _u, _t: {"title": "Voice Lock Demo"},
-        communicator_factory=_recording_comm,
-        cache_root=tmp_path / "voice_lock_cache",
-        auto_fit_duration=False,
-    )
-    try:
-        session = manager.create_or_get_session(
-            url="https://youtu.be/dQw4w9WgXcQ",
-            tts_engine=TTSEngine.EDGE,
-            voice="ar-EG-ShakirNeural",
-        )
-        assert len(session.segments) == 3
-        session.get_segment(0, timeout=15.0, lookahead=0)
-        hamdan_calls_seg0 = len([v for _, v in calls if v == "ar-AE-HamdanNeural"])
-        assert hamdan_calls_seg0 >= 1
-
-        calls.clear()
-        session.get_segment(1, timeout=15.0, lookahead=0)
-        session.get_segment(2, timeout=15.0, lookahead=0)
-        # Segments 1 & 2 MUST stay locked on Hamdan and NEVER retry Shakir
-        voices_after = [v for _, v in calls]
-        assert voices_after
-        assert all(v == "ar-AE-HamdanNeural" for v in voices_after), voices_after
-
-        # Verify voice lock persisted to disk across reload
-        lock_file = session.cache_dir / "voice_lock.json"
-        assert lock_file.exists()
-        lock_data = json.loads(lock_file.read_text(encoding="utf-8"))
-        assert lock_data["engine"] == "edge"
-        assert lock_data["voice"] == "ar-AE-HamdanNeural"
-    finally:
-        manager.close_all()
-
-
-def test_live_session_locks_onto_edge_after_gemini_fails_in_auto_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    gemini_attempts: list[int] = []
-    edge_attempts: list[str] = []
-
-    class _TwoSegApi:
-        def fetch(self, video_id: str, languages: list[str] | None = None) -> list[Any]:
-            return [
-                TranscriptCue(text="First segment covers AI Agents.", start=0.0, duration=15.0),
-                TranscriptCue(text="Second segment covers MCP routing.", start=15.0, duration=15.0),
-            ]
-
-    def _fake_gemini_fail(*_args, **_kwargs):
-        gemini_attempts.append(1)
-        raise RuntimeError("429 GenerateRequestsPerDay quota exceeded")
-
-    def _fake_edge_ok(_text, output_mp3, *, voice: str, result_meta=None, **_kwargs):
-        edge_attempts.append(voice)
-        if result_meta is not None:
-            result_meta["engine"] = "edge"
-            result_meta["voice"] = voice
-        p = Path(output_mp3)
-        p.write_bytes(b"ID3" + b"\x00" * 512)
-        return p
-
-    monkeypatch.setattr("src.tts._has_gemini_api_key", lambda: True)
-    monkeypatch.setattr("src.tts.synthesize_speech_gemini", _fake_gemini_fail)
-    monkeypatch.setattr("src.tts.synthesize_speech_edge", _fake_edge_ok)
-
-    from src.tts import reset_tts_runtime_state
-
-    reset_tts_runtime_state()
-    manager = LiveSessionManager(
-        router_factory=lambda: LLMRouter({"gemini": _FakeStubAdapter("gemini")}),
-        transcript_api_cls=_TwoSegApi,
-        http_get_json=lambda _u, _t: {"title": "Gemini Fallback Lock"},
-        cache_root=tmp_path / "gem_lock_cache",
-        auto_fit_duration=False,
-    )
-    try:
-        session = manager.create_or_get_session(
-            url="https://youtu.be/dQw4w9WgXcQ",
-            tts_engine=TTSEngine.AUTO,
-            voice="Charon",
-        )
-        session.get_segment(0, timeout=15.0, lookahead=0)
-        assert len(gemini_attempts) == 1
-        # Simulate cooldown expiring between segments — session lock must STILL keep Edge!
-        reset_tts_runtime_state()
-        session.get_segment(1, timeout=15.0, lookahead=0)
-        assert len(gemini_attempts) == 1
-        assert len(edge_attempts) == 2
-        assert edge_attempts[0] == edge_attempts[1]
-    finally:
-        reset_tts_runtime_state()
-        manager.close_all()

@@ -290,6 +290,7 @@ class DownloadJobManager:
             voice=req.voice or None,
             rate=req.rate,
             start_time=0.0,
+            window_profile="export",
         )
         self._update(record, title=session.title)
         total = len(session.segments)

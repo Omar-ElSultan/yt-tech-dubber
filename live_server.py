@@ -25,7 +25,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from src.dependencies import DependencyManager
 from src.diagnostics import log_event, log_issue, read_recent_logs, redact_secrets
@@ -64,6 +64,7 @@ from src.realtime import LiveSessionManager
 from src.secrets_store import (
     SECRET_ENV_VARS,
     encryption_backend_name,
+    get_gemini_api_keys,
     is_encrypted_value,
     read_env_encryption_map,
     update_encrypted_env_file,
@@ -80,12 +81,9 @@ STUDIO_CONFIG_FILENAME = "_studio_config.json"
 
 ALLOWED_API_KEY_VARS: tuple[str, ...] = (
     "GEMINI_API_KEY",
-    "GROQ_API_KEY",
-    "NVIDIA_API_KEY",
-    "OPENROUTER_API_KEY",
-    "FREEAI_API_KEY",
-    "CUSTOM_OPENAI_BASE_URL",
-    "CUSTOM_OPENAI_MODEL",
+    "GEMINI_API_KEY_2",
+    "GEMINI_API_KEY_3",
+    "GEMINI_MODEL",
 )
 _SECRET_KEY_VARS = SECRET_ENV_VARS
 
@@ -110,14 +108,24 @@ class CuePayload(BaseModel):
 
 class CreateSessionPayload(BaseModel):
     url: str = Field(..., min_length=3)
-    provider: ProviderName = ProviderName.AUTO
+    provider: ProviderName = ProviderName.GEMINI
     style: ArabicStyle = ArabicStyle.EGYPTIAN
-    tts_engine: TTSEngine = TTSEngine.AUTO
+    tts_engine: TTSEngine = TTSEngine.GEMINI
     voice: str = ""
     rate: int | str = DEFAULT_SPEECH_RATE
     start_time: float = Field(default=0.0, ge=0.0)
     title: str | None = None
     cues: list[CuePayload] | None = None
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _coerce_provider(cls, _val: Any) -> ProviderName:
+        return ProviderName.GEMINI
+
+    @field_validator("tts_engine", mode="before")
+    @classmethod
+    def _coerce_tts_engine(cls, _val: Any) -> TTSEngine:
+        return TTSEngine.GEMINI
 
 
 class ProbePayload(BaseModel):
@@ -132,11 +140,21 @@ class DownloadMergeJobPayload(BaseModel):
     audio_mix_mode: AudioMixMode = AudioMixMode.VOICEOVER_DUCK
     duck_volume_pct: int = Field(default=12, ge=0, le=100)
     embed_subtitles: bool = True
-    provider: ProviderName = ProviderName.AUTO
+    provider: ProviderName = ProviderName.GEMINI
     style: ArabicStyle = ArabicStyle.EGYPTIAN
-    tts_engine: TTSEngine = TTSEngine.AUTO
+    tts_engine: TTSEngine = TTSEngine.GEMINI
     voice: str = ""
     rate: int | str = DEFAULT_SPEECH_RATE
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _coerce_provider(cls, _val: Any) -> ProviderName:
+        return ProviderName.GEMINI
+
+    @field_validator("tts_engine", mode="before")
+    @classmethod
+    def _coerce_tts_engine(cls, _val: Any) -> TTSEngine:
+        return TTSEngine.GEMINI
 
 
 class SystemConfigPayload(BaseModel):
@@ -180,6 +198,7 @@ def _read_keys_status(env_path: Path) -> dict[str, Any]:
         "keys": keys_info,
         "env_path": str(env_path),
         "encryption_backend": encryption_backend_name(),
+        "configured_key_count": len(get_gemini_api_keys(load_env=False)),
     }
 
 
@@ -488,7 +507,8 @@ def create_live_app(
             "default_voice": default_voice_for_env(),
             "voices": [{"label": label, "id": vid} for label, vid in list_voice_choices()],
             "configured_providers": configured,
-            "providers": [p.value for p in ProviderName],
+            "configured_key_count": cfg.configured_key_count(),
+            "providers": [ProviderName.GEMINI.value],
             "output_dir": str(_current_output_dir()),
             "ffmpeg_available": bool(tools_by_id.get("ffmpeg", {}).get("installed")),
             "ffprobe_available": bool(tools_by_id.get("ffprobe", {}).get("installed")),

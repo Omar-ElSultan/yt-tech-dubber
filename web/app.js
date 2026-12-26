@@ -86,8 +86,7 @@
       .replace(" (Warm Male Narrator)", " (Male)")
       .replace(" (Energetic Male Podcaster)", " (Male)")
       .replace(" (Clear Female Host)", " (Female)")
-      .replace(" (Warm Female Narrator)", " (Female)")
-      .replace("Edge TTS — ", "Edge - ");
+      .replace(" (Warm Female Narrator)", " (Female)");
   }
 
   function loadStoredSettings() {
@@ -105,9 +104,7 @@
         SETTINGS_KEY,
         JSON.stringify({
           style: $("style-select").value,
-          ttsEngine: $("tts-engine-select").value,
           voice: $("voice-select").value,
-          provider: $("provider-select").value,
           rate: $("rate-select").value,
           duckVolume: Number($("duck-slider").value),
           dubVolume: Number($("dub-vol-slider").value),
@@ -128,9 +125,7 @@
       }
     };
     setIfValid("style-select", saved.style);
-    setIfValid("tts-engine-select", saved.ttsEngine);
     setIfValid("voice-select", saved.voice);
-    setIfValid("provider-select", saved.provider);
     setIfValid("rate-select", saved.rate);
     if (typeof saved.duckVolume === "number") {
       $("duck-slider").value = String(Math.max(0, Math.min(100, saved.duckVolume)));
@@ -252,9 +247,8 @@
 
   const KEY_INPUT_MAP = [
     ["GEMINI_API_KEY", "key-gemini"],
-    ["GROQ_API_KEY", "key-groq"],
-    ["OPENROUTER_API_KEY", "key-openrouter"],
-    ["NVIDIA_API_KEY", "key-nvidia"],
+    ["GEMINI_API_KEY_2", "key-gemini-2"],
+    ["GEMINI_API_KEY_3", "key-gemini-3"],
   ];
 
   async function loadSystemKeys() {
@@ -269,18 +263,52 @@
       }
       for (const [envName] of KEY_INPUT_MAP) {
         const badge = $(`key-status-${envName}`);
-        if (!badge) continue;
+        const clearBtn = $(`key-clear-${envName}`);
         const info = keys[envName];
-        if (info && info.configured) {
-          badge.textContent = info.masked || "مُفعل";
-          badge.classList.add("ok");
-        } else {
-          badge.textContent = "غير مُعد";
-          badge.classList.remove("ok");
+        const configured = Boolean(info && info.configured);
+        if (badge) {
+          if (configured) {
+            badge.textContent = info.masked || "مُفعل";
+            badge.classList.add("ok");
+          } else {
+            badge.textContent = "غير مُعد";
+            badge.classList.remove("ok");
+          }
+        }
+        if (clearBtn) {
+          clearBtn.classList.toggle("hidden", !configured);
         }
       }
     } catch {
       // Ignore transient error
+    }
+  }
+
+  async function clearSystemKey(envName) {
+    const feedback = $("keys-feedback");
+    if (feedback) {
+      feedback.className = "inline-feedback";
+      feedback.textContent = "جاري المسح...";
+    }
+    try {
+      const res = await fetch("/api/system/keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear: [envName] }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "تعذّر مسح المفتاح.");
+      if (feedback) {
+        feedback.className = "inline-feedback ok";
+        feedback.textContent = "تم مسح المفتاح.";
+      }
+      await loadSystemKeys();
+      await loadHealth();
+    } catch (err) {
+      if (feedback) {
+        feedback.className = "inline-feedback err";
+        feedback.textContent = err.message || "فشل المسح.";
+      }
     }
   }
 
@@ -312,24 +340,11 @@
         const el = $(inputId);
         if (el) el.value = "";
       }
+      const keyCount = Number(data.configured_key_count || 0);
       feedback.className = "inline-feedback ok";
-      feedback.textContent = "تم حفظ المفاتيح.";
+      feedback.textContent = `تم حفظ المفاتيح (${keyCount} نشط — تبديل تلقائي).`;
       await loadSystemKeys();
       await loadHealth();
-      if (values.GEMINI_API_KEY && $("tts-engine-select").value !== "edge") {
-        const voiceSel = $("voice-select");
-        const curVoice = voiceSel ? voiceSel.value : "";
-        const targetVoice = data.default_voice || "Charon";
-        if (
-          voiceSel &&
-          (!curVoice || curVoice.startsWith("ar-")) &&
-          [...voiceSel.options].some((o) => o.value === targetVoice)
-        ) {
-          voiceSel.value = targetVoice;
-          saveStoredSettings();
-          feedback.textContent = "تم حفظ المفاتيح وتفعيل صوت Gemini المصري.";
-        }
-      }
     } catch (err) {
       feedback.className = "inline-feedback err";
       feedback.textContent = err.message || "فشل الحفظ.";
@@ -490,10 +505,9 @@
       $("conn-dot").className = "dot ok";
       $("conn-label").textContent = "متصل";
 
-      const providers = Array.isArray(data.configured_providers)
-        ? data.configured_providers.join(" / ")
-        : "—";
-      $("diag-providers").textContent = providers || "غير مهيأ";
+      const keyCount = Number(data.configured_key_count || 0);
+      $("diag-providers").textContent =
+        keyCount > 0 ? `${keyCount} key(s) (Gemini)` : "غير مهيأ";
       $("diag-ffmpeg").textContent = data.ffmpeg_available ? "متوفر" : "غير متوفر";
       if ($("diag-ffprobe")) {
         $("diag-ffprobe").textContent = data.ffprobe_available ? "متوفر" : "غير متوفر";
@@ -504,10 +518,9 @@
         $("output-dir-input").value = data.output_dir;
       }
 
-      const configuredList = Array.isArray(data.configured_providers) ? data.configured_providers : [];
       const banner = $("setup-banner");
       if (banner && !state.bannerDismissed) {
-        banner.classList.toggle("hidden", configuredList.length > 0);
+        banner.classList.toggle("hidden", keyCount > 0);
       }
 
       const voiceSel = $("voice-select");
@@ -984,9 +997,9 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           url,
-          provider: $("provider-select").value,
+          provider: "gemini",
           style: $("style-select").value,
-          tts_engine: $("tts-engine-select").value,
+          tts_engine: "gemini",
           voice: $("voice-select").value,
           rate: $("rate-select").value,
           start_time: 0,
@@ -1166,9 +1179,9 @@
         audio_mix_mode: $("mix-mode-select").value,
         duck_volume_pct: Number($("export-duck-slider").value || 12),
         embed_subtitles: Boolean($("embed-srt-check").checked),
-        provider: $("provider-select").value,
+        provider: "gemini",
         style: $("style-select").value,
-        tts_engine: $("tts-engine-select").value,
+        tts_engine: "gemini",
         voice: $("voice-select").value,
         rate: $("rate-select").value,
       };
@@ -1569,6 +1582,12 @@
     $("settings-close-btn").addEventListener("click", () => setDrawerOpen(false));
     $("drawer-backdrop").addEventListener("click", () => setDrawerOpen(false));
     $("save-keys-btn").addEventListener("click", saveSystemKeys);
+    for (const [envName] of KEY_INPUT_MAP) {
+      const clearBtn = $(`key-clear-${envName}`);
+      if (clearBtn) {
+        clearBtn.addEventListener("click", () => clearSystemKey(envName));
+      }
+    }
     $("setup-banner-btn").addEventListener("click", () => setDrawerOpen(true));
     $("setup-banner-dismiss").addEventListener("click", () => {
       state.bannerDismissed = true;
@@ -1628,7 +1647,7 @@
       });
     }
 
-    for (const id of ["style-select", "tts-engine-select", "voice-select", "provider-select", "rate-select"]) {
+    for (const id of ["style-select", "voice-select", "rate-select"]) {
       $(id).addEventListener("change", saveStoredSettings);
     }
 

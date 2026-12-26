@@ -464,6 +464,35 @@ button:disabled {
   color: var(--status-ok);
 }
 
+.key-status-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.key-clear-btn {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-ar);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.key-clear-btn:hover {
+  color: var(--status-err);
+  border-color: var(--status-err);
+}
+
+.keys-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+}
+
 .key-input {
   height: 34px;
   padding: 0 10px;

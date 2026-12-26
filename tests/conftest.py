@@ -1,9 +1,9 @@
-"""Shared lightweight boundary stubs for yt-tech-dubber tests."""
+"""Shared lightweight boundary stubs for Omar ElSultan dubber tests (Google AI Studio only)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+from types import SimpleNamespace
 
 
 @dataclass
@@ -35,11 +35,19 @@ class FakeProvider:
         return nxt
 
 
-class FakeCommunicate:
-    def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
-        self.text = text
-        self.voice = voice
-        self.rate = rate
+class FakeGeminiTTSClient:
+    """Stub google-genai Client returning 0.5s of 24kHz 16-bit mono PCM audio."""
 
-    def save_sync(self, path: str) -> None:
-        Path(path).write_bytes(b"ID3-fake-mp3-data")
+    def __init__(self, *, pcm_bytes: bytes | None = None, counter: list[int] | None = None) -> None:
+        self._pcm = pcm_bytes if pcm_bytes is not None else (b"\x01\x00" * 12000)
+        self._counter = counter
+        self.models = SimpleNamespace(generate_content=self._generate_content)
+        self.calls: list[dict] = []
+
+    def _generate_content(self, **kwargs):
+        self.calls.append(kwargs)
+        if self._counter is not None:
+            self._counter.append(1)
+        part = SimpleNamespace(inline_data=SimpleNamespace(data=self._pcm))
+        cand = SimpleNamespace(content=SimpleNamespace(parts=[part]))
+        return SimpleNamespace(candidates=[cand])

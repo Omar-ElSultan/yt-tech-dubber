@@ -1,64 +1,51 @@
-"""Multi-provider free AI Router with automatic Fallback Chain (Gemini, Groq, OpenRouter, Custom)."""
+"""Google AI Studio-only LLM router with multi-key and multi-model fallback rotation."""
 
 from __future__ import annotations
 
 import os
+import re
 import threading
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Protocol
 
 from src.diagnostics import log_event, log_issue
 from src.models import ProviderFailure, ProviderName, TranslationResult
-from src.paths import get_env_file_path
-from src.secrets_store import decrypt_secret, is_encrypted_value, load_app_env
+from src.secrets_store import get_gemini_api_keys
 
-PROVIDER_PRIORITY: tuple[ProviderName, ...] = (
-    ProviderName.GEMINI,
-    ProviderName.GROQ,
-    ProviderName.NVIDIA,
-    ProviderName.OPENROUTER,
-    ProviderName.FREEAI,
-    ProviderName.CUSTOM,
-)
+PROVIDER_PRIORITY: tuple[ProviderName, ...] = (ProviderName.GEMINI,)
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
-DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3.5-lightning:free"
-DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-DEFAULT_FREEAI_MODEL = "cheaperinference/nemotron-3.5-lightning-free"
-
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-FREEAI_BASE_URL = "https://www.freeai.com/api/v1"
-LOCAL_ENDPOINT_FALLBACK_KEY = "local-no-key"
+GEMINI_TEXT_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+)
 
 
 class ProviderError(RuntimeError):
-    """Base error raised by an AI Provider adapter."""
+    """Base error raised by the Google AI Studio Gemini adapter."""
 
 
 class ProviderRateLimitError(ProviderError):
-    """Raised when an AI Provider returns HTTP 429 / quota exhaustion."""
+    """Raised when Google AI Studio returns HTTP 429 / quota exhaustion across models on a key."""
 
 
 class AllProvidersFailedError(RuntimeError):
-    """Raised when every AI Provider in the Fallback Chain fails."""
+    """Raised when every configured Google AI Studio key fails."""
 
     def __init__(self, failures: list[ProviderFailure], *, no_configured_providers: bool = False) -> None:
         self.failures = tuple(failures)
         if no_configured_providers or not failures:
             msg = (
-                "No AI providers are configured. Copy .env.example to .env and add at least one "
-                "API key (GEMINI_API_KEY, GROQ_API_KEY, NVIDIA_API_KEY, OPENROUTER_API_KEY, "
-                "FREEAI_API_KEY, or CUSTOM_OPENAI_BASE_URL + CUSTOM_OPENAI_MODEL)."
+                "لا يوجد مفتاح Google AI Studio (GEMINI_API_KEY) مهيأ. "
+                "افتح الإعدادات وأضف مفتاحك المجاني من https://aistudio.google.com/apikey."
             )
         else:
             details = "; ".join(
                 f"{f.provider} ({'429 rate-limit' if f.is_rate_limit else 'error'}): {f.error}"
                 for f in failures
             )
-            msg = f"All configured AI providers failed: {details}"
+            msg = f"فشلت جميع مفاتيح Google AI Studio المهيأة: {details}"
         super().__init__(msg)
 
 
@@ -74,25 +61,14 @@ class LLMProvider(Protocol):
 
 @dataclass(frozen=True)
 class RouterConfig:
-    """Environment configuration for all supported AI Providers."""
+    """Environment configuration for Google AI Studio (1..3+ rotated API keys)."""
 
-    gemini_api_key: str = ""
+    gemini_api_keys: tuple[str, ...] = ()
     gemini_model: str = DEFAULT_GEMINI_MODEL
-    groq_api_key: str = ""
-    groq_model: str = DEFAULT_GROQ_MODEL
-    nvidia_api_key: str = ""
-    nvidia_model: str = DEFAULT_NVIDIA_MODEL
-    nvidia_base_url: str = NVIDIA_BASE_URL
-    openrouter_api_key: str = ""
-    openrouter_model: str = DEFAULT_OPENROUTER_MODEL
-    openrouter_site_url: str = "http://localhost:7860"
-    openrouter_app_name: str = "yt-tech-dubber"
-    freeai_api_key: str = ""
-    freeai_model: str = DEFAULT_FREEAI_MODEL
-    freeai_base_url: str = FREEAI_BASE_URL
-    custom_base_url: str = ""
-    custom_api_key: str = ""
-    custom_model: str = ""
+
+    @property
+    def gemini_api_key(self) -> str:
+        return self.gemini_api_keys[0] if self.gemini_api_keys else ""
 
     @classmethod
     def from_env(
@@ -101,110 +77,47 @@ class RouterConfig:
         *,
         load_dotenv_file: bool = True,
     ) -> RouterConfig:
-        if load_dotenv_file and env is None:
-            load_app_env(env_path=get_env_file_path(), override=False)
+        keys = get_gemini_api_keys(env=env, load_env=load_dotenv_file)
         source = env if env is not None else os.environ
-
-        def _get(key: str, default: str = "") -> str:
-            raw = (source.get(key) or default).strip()
-            if raw and is_encrypted_value(raw):
-                try:
-                    return decrypt_secret(raw)
-                except ValueError:
-                    return ""
-            return raw
-
-        return cls(
-            gemini_api_key=_get("GEMINI_API_KEY"),
-            gemini_model=_get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
-            groq_api_key=_get("GROQ_API_KEY"),
-            groq_model=_get("GROQ_MODEL", DEFAULT_GROQ_MODEL),
-            nvidia_api_key=_get("NVIDIA_API_KEY"),
-            nvidia_model=_get("NVIDIA_MODEL", DEFAULT_NVIDIA_MODEL),
-            nvidia_base_url=_get("NVIDIA_BASE_URL", NVIDIA_BASE_URL),
-            openrouter_api_key=_get("OPENROUTER_API_KEY"),
-            openrouter_model=_get("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL),
-            openrouter_site_url=_get("OPENROUTER_SITE_URL", "http://localhost:7860"),
-            openrouter_app_name=_get("OPENROUTER_APP_NAME", "yt-tech-dubber"),
-            freeai_api_key=_get("FREEAI_API_KEY"),
-            freeai_model=_get("FREEAI_MODEL", DEFAULT_FREEAI_MODEL),
-            freeai_base_url=_get("FREEAI_BASE_URL", FREEAI_BASE_URL),
-            custom_base_url=_get("CUSTOM_OPENAI_BASE_URL"),
-            custom_api_key=_get("CUSTOM_OPENAI_API_KEY"),
-            custom_model=_get("CUSTOM_OPENAI_MODEL"),
-        )
+        model = (source.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+        return cls(gemini_api_keys=tuple(keys), gemini_model=model)
 
     def build_providers(self) -> dict[str, LLMProvider]:
-        """Instantiate adapters for every configured AI Provider."""
+        """Instantiate one GeminiProvider slot per configured Google AI Studio key."""
         providers: dict[str, LLMProvider] = {}
-        if self.gemini_api_key:
-            providers[ProviderName.GEMINI.value] = GeminiProvider(
-                api_key=self.gemini_api_key,
+        for idx, key in enumerate(self.gemini_api_keys):
+            slot_name = ProviderName.GEMINI.value if idx == 0 else f"gemini_key{idx + 1}"
+            providers[slot_name] = GeminiProvider(
+                api_key=key,
                 model=self.gemini_model,
-            )
-        if self.groq_api_key:
-            providers[ProviderName.GROQ.value] = OpenAICompatibleProvider(
-                name=ProviderName.GROQ.value,
-                api_key=self.groq_api_key,
-                base_url=GROQ_BASE_URL,
-                model=self.groq_model,
-            )
-        if self.nvidia_api_key:
-            providers[ProviderName.NVIDIA.value] = OpenAICompatibleProvider(
-                name=ProviderName.NVIDIA.value,
-                api_key=self.nvidia_api_key,
-                base_url=self.nvidia_base_url,
-                model=self.nvidia_model,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-            )
-        if self.openrouter_api_key:
-            headers = {
-                "HTTP-Referer": self.openrouter_site_url,
-                "X-Title": self.openrouter_app_name,
-            }
-            providers[ProviderName.OPENROUTER.value] = OpenAICompatibleProvider(
-                name=ProviderName.OPENROUTER.value,
-                api_key=self.openrouter_api_key,
-                base_url=OPENROUTER_BASE_URL,
-                model=self.openrouter_model,
-                default_headers=headers,
-                extra_body={"reasoning": {"effort": "none"}},
-            )
-        if self.freeai_api_key:
-            providers[ProviderName.FREEAI.value] = OpenAICompatibleProvider(
-                name=ProviderName.FREEAI.value,
-                api_key=self.freeai_api_key,
-                base_url=self.freeai_base_url,
-                model=self.freeai_model,
-            )
-        if self.custom_base_url and self.custom_model:
-            providers[ProviderName.CUSTOM.value] = OpenAICompatibleProvider(
-                name=ProviderName.CUSTOM.value,
-                api_key=self.custom_api_key or LOCAL_ENDPOINT_FALLBACK_KEY,
-                base_url=self.custom_base_url,
-                model=self.custom_model,
+                name=slot_name,
+                fallback_models=GEMINI_TEXT_FALLBACK_MODELS,
             )
         return providers
 
     def configured_providers(self) -> list[ProviderName]:
-        built = self.build_providers()
-        return [p for p in PROVIDER_PRIORITY if p.value in built]
+        return [ProviderName.GEMINI] if self.gemini_api_keys else []
+
+    def configured_key_count(self) -> int:
+        return len(self.gemini_api_keys)
 
 
 class GeminiProvider:
-    """Google Gemini adapter using the official google-genai SDK."""
-
-    name = ProviderName.GEMINI.value
+    """Google AI Studio adapter using the official google-genai SDK with model fallback."""
 
     def __init__(
         self,
         api_key: str,
         model: str = DEFAULT_GEMINI_MODEL,
         *,
+        name: str = ProviderName.GEMINI.value,
+        fallback_models: tuple[str, ...] = (),
         client: object | None = None,
     ) -> None:
+        self.name = name
         self._api_key = api_key
         self.model = model
+        self._fallback_models = tuple(fallback_models)
         self._client = client
         self._client_lock = threading.Lock()
 
@@ -225,121 +138,72 @@ class GeminiProvider:
         from google.genai import types
 
         client = self._get_client()
-        try:
-            response = client.models.generate_content(
-                model=self.model,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=0.4,
-                ),
-            )
-        except genai_errors.APIError as exc:
-            code = getattr(exc, "code", None)
-            status = str(getattr(exc, "status", "") or "")
-            if code == 429 or status == "RESOURCE_EXHAUSTED" or "429" in str(exc):
-                raise ProviderRateLimitError(f"Gemini rate limit (429): {exc}") from exc
-            raise ProviderError(f"Gemini API error ({code}): {exc}") from exc
-        except Exception as exc:
-            if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
-                raise ProviderRateLimitError(f"Gemini rate limit: {exc}") from exc
-            raise ProviderError(f"Gemini request failed: {exc}") from exc
+        model_chain = [self.model] + [m for m in self._fallback_models if m != self.model]
+        last_rate_err: Exception | None = None
+        last_err: Exception | None = None
 
-        text = (getattr(response, "text", None) or "").strip()
-        if not text:
-            raise ProviderError("Gemini returned an empty response.")
-        return text
-
-
-class OpenAICompatibleProvider:
-    """Unified adapter for Groq, OpenRouter, and custom OpenAI-compatible endpoints."""
-
-    def __init__(
-        self,
-        *,
-        name: str,
-        api_key: str,
-        base_url: str,
-        model: str,
-        default_headers: dict[str, str] | None = None,
-        extra_body: dict[str, object] | None = None,
-        timeout: float = 45.0,
-        client: object | None = None,
-    ) -> None:
-        self.name = name
-        self.model = model
-        self._api_key = api_key
-        self._base_url = base_url
-        self._default_headers = default_headers or {}
-        self._extra_body = extra_body
-        self._timeout = timeout
-        self._client = client
-        self._client_lock = threading.Lock()
-
-    def _get_client(self):
-        if self._client is None:
-            with self._client_lock:
-                if self._client is None:
-                    from openai import OpenAI
-
-                    self._client = OpenAI(
-                        api_key=self._api_key,
-                        base_url=self._base_url,
-                        default_headers=self._default_headers or None,
-                        max_retries=1,
-                        timeout=self._timeout,
-                    )
-        return self._client
-
-    def generate(self, system_prompt: str, user_prompt: str) -> str:
-        from openai import APIStatusError, RateLimitError
-
-        client = self._get_client()
-        request_kwargs: dict[str, object] = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.4,
-        }
-        if self._extra_body:
-            request_kwargs["extra_body"] = self._extra_body
-        try:
-            # Guard against keepalive whitespace streams that defeat per-read socket timeouts.
-            from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-
-            pool = ThreadPoolExecutor(max_workers=1)
+        for candidate_model in model_chain:
             try:
-                future = pool.submit(client.chat.completions.create, **request_kwargs)
-                response = future.result(timeout=self._timeout + 10.0)
-            except FutureTimeoutError as exc:
-                raise ProviderError(
-                    f"{self.name} exceeded wall-clock timeout ({self._timeout + 10.0:.0f}s)."
-                ) from exc
-            finally:
-                pool.shutdown(wait=False, cancel_futures=True)
-        except RateLimitError as exc:
-            raise ProviderRateLimitError(f"{self.name} rate limit (429): {exc}") from exc
-        except APIStatusError as exc:
-            if exc.status_code == 429:
-                raise ProviderRateLimitError(f"{self.name} rate limit (429): {exc}") from exc
-            raise ProviderError(f"{self.name} API error ({exc.status_code}): {exc}") from exc
-        except Exception as exc:
-            if "429" in str(exc):
-                raise ProviderRateLimitError(f"{self.name} rate limit: {exc}") from exc
-            raise ProviderError(f"{self.name} request failed: {exc}") from exc
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        temperature=0.4,
+                    ),
+                )
+            except genai_errors.APIError as exc:
+                code = getattr(exc, "code", None)
+                status = str(getattr(exc, "status", "") or "")
+                low = str(exc).lower()
+                if code in (401, 403) or "api_key_invalid" in low or status == "UNAUTHENTICATED":
+                    raise ProviderError(
+                        f"مفتاح Google AI Studio غير صالح أو غير مفعّل ({self.name}): {exc}"
+                    ) from exc
+                if code == 429 or status == "RESOURCE_EXHAUSTED" or re.search(r"(?<![a-z0-9])429(?![a-z0-9])", low):
+                    last_rate_err = exc
+                    log_event(
+                        "llm_router",
+                        f"{self.name} hit 429 on {candidate_model}; trying next Gemini model",
+                        level="WARNING",
+                    )
+                    continue
+                last_err = exc
+                continue
+            except Exception as exc:
+                low = str(exc).lower()
+                if "api_key_invalid" in low or "unauthenticated" in low:
+                    raise ProviderError(
+                        f"مفتاح Google AI Studio غير صالح أو غير مفعّل ({self.name}): {exc}"
+                    ) from exc
+                if "resource_exhausted" in low or re.search(r"(?<![a-z0-9])429(?![a-z0-9])", low):
+                    last_rate_err = exc
+                    log_event(
+                        "llm_router",
+                        f"{self.name} hit 429 on {candidate_model}; trying next Gemini model",
+                        level="WARNING",
+                    )
+                    continue
+                last_err = exc
+                continue
 
-        choices = getattr(response, "choices", None) or []
-        content = (choices[0].message.content if choices else "") or ""
-        text = content.strip()
-        if not text:
-            raise ProviderError(f"{self.name} returned an empty response.")
-        return text
+            text = (getattr(response, "text", None) or "").strip()
+            if not text:
+                last_err = ProviderError(f"Gemini ({candidate_model}) returned an empty response.")
+                continue
+            return text
+
+        if last_rate_err is not None:
+            raise ProviderRateLimitError(
+                f"Gemini rate limit (429) on {self.name}: {last_rate_err}"
+            ) from last_rate_err
+        if last_err is not None:
+            raise ProviderError(f"Gemini request failed on {self.name}: {last_err}") from last_err
+        raise ProviderError(f"Gemini request failed on {self.name}.")
 
 
 def build_providers_from_config(config: RouterConfig) -> dict[str, LLMProvider]:
-    """Instantiate configured provider adapters according to RouterConfig."""
+    """Instantiate configured Google AI Studio provider slots."""
     return config.build_providers()
 
 
@@ -350,7 +214,7 @@ def _normalize_provider_name(provider: ProviderName | str) -> str:
 
 
 class LLMRouter:
-    """Routes prompts across configured AI Providers with automatic Fallback Chain."""
+    """Routes prompts across configured Google AI Studio API keys with automatic rotation."""
 
     def __init__(self, providers: Mapping[str, LLMProvider]) -> None:
         self._providers: dict[str, LLMProvider] = dict(providers)
@@ -367,19 +231,26 @@ class LLMRouter:
 
     @property
     def available_providers(self) -> list[str]:
-        ordered = [p.value for p in PROVIDER_PRIORITY if p.value in self._providers]
+        ordered: list[str] = []
+        if ProviderName.GEMINI.value in self._providers:
+            ordered.append(ProviderName.GEMINI.value)
+        rotated = sorted(
+            (name for name in self._providers if name.startswith("gemini_key")),
+            key=lambda s: int(s[len("gemini_key") :]) if s[len("gemini_key") :].isdigit() else 999,
+        )
+        ordered.extend(rotated)
         extras = [name for name in self._providers if name not in ordered]
         return ordered + extras
 
     def resolve_chain(
         self,
-        preferred_provider: ProviderName | str = ProviderName.AUTO,
+        preferred_provider: ProviderName | str = ProviderName.GEMINI,
         *,
         demoted_providers: Iterable[str] = (),
     ) -> list[str]:
         pref = _normalize_provider_name(preferred_provider)
         chain = list(self.available_providers)
-        if pref and pref != ProviderName.AUTO.value and pref in chain:
+        if pref and pref not in (ProviderName.AUTO.value, ProviderName.GEMINI.value) and pref in chain:
             chain.remove(pref)
             chain.insert(0, pref)
 
@@ -394,7 +265,7 @@ class LLMRouter:
         system_prompt: str,
         user_prompt: str,
         *,
-        preferred_provider: ProviderName | str = ProviderName.AUTO,
+        preferred_provider: ProviderName | str = ProviderName.GEMINI,
         demoted_providers: Iterable[str] = (),
     ) -> TranslationResult:
         pref = _normalize_provider_name(preferred_provider)
@@ -405,15 +276,6 @@ class LLMRouter:
             err = AllProvidersFailedError([], no_configured_providers=True)
             log_issue("llm_router", str(err), exc=err)
             raise err
-
-        if pref and pref != ProviderName.AUTO.value and pref not in self._providers:
-            failures.append(
-                ProviderFailure(
-                    provider=pref,
-                    error=f"Provider '{pref}' is not configured in .env.",
-                    is_rate_limit=False,
-                )
-            )
 
         for provider_name in chain:
             adapter = self._providers[provider_name]
@@ -426,12 +288,20 @@ class LLMRouter:
                     failures=tuple(failures),
                 )
             except ProviderRateLimitError as exc:
-                log_event("llm_router", f"Provider {provider_name} hit 429 rate limit: {exc}", level="WARNING")
+                log_event(
+                    "llm_router",
+                    f"Key slot {provider_name} hit 429 rate limit: {exc}",
+                    level="WARNING",
+                )
                 failures.append(
                     ProviderFailure(provider=provider_name, error=str(exc), is_rate_limit=True)
                 )
             except Exception as exc:
-                log_event("llm_router", f"Provider {provider_name} failed: {exc}", level="WARNING")
+                log_event(
+                    "llm_router",
+                    f"Key slot {provider_name} failed: {exc}",
+                    level="WARNING",
+                )
                 is_429 = "429" in str(exc) or "rate limit" in str(exc).lower()
                 failures.append(
                     ProviderFailure(provider=provider_name, error=str(exc), is_rate_limit=is_429)

@@ -28,6 +28,7 @@ from src.models import (
     VideoProbeInfo,
 )
 from src.realtime import LiveSessionManager
+from tests.conftest import FakeGeminiTTSClient
 
 
 class _TimedFakeApi:
@@ -133,7 +134,7 @@ def test_v2_job_manager_and_api_end_to_end_reuses_cache_and_cleans_tmp(tmp_path:
         router_factory=lambda: LLMRouter({"gemini": llm}),
         transcript_api_cls=_TimedFakeApi,
         http_get_json=lambda _u, _t: {"title": "Agents & MCP Lab"},
-        communicator_factory=lambda text, voice, rate: _FakeWavEdge(text, voice, rate=rate, calls=tts_calls),
+        gemini_tts_client=FakeGeminiTTSClient(counter=tts_calls),
         cache_root=cache_dir,
         auto_fit_duration=False,
     )
@@ -145,9 +146,9 @@ def test_v2_job_manager_and_api_end_to_end_reuses_cache_and_cleans_tmp(tmp_path:
     app = create_live_app(sess_mgr, job_manager=job_mgr, output_dir=out_dir, probe_fn=_fake_probe)
 
     with TestClient(app) as client:
-        # Health reports v2.1.2
+        # Health reports v2.2.0
         health = client.get("/api/health").json()
-        assert health["version"] == "2.1.2"
+        assert health["version"] == "2.2.0"
         assert health["name"] == "Omar ElSultan dubber"
         assert health["ffmpeg_available"] is True
 
@@ -199,7 +200,7 @@ def test_v2_job_manager_and_api_end_to_end_reuses_cache_and_cleans_tmp(tmp_path:
                 "duck_volume_pct": 12,
                 "embed_subtitles": True,
                 "tts_engine": "edge",
-                "voice": "ar-EG-ShakirNeural",
+                "voice": "Charon",
             },
         )
         assert start.status_code == 200
@@ -222,8 +223,8 @@ def test_v2_job_manager_and_api_end_to_end_reuses_cache_and_cleans_tmp(tmp_path:
                 "url": "https://youtu.be/dQw4w9WgXcQ",
                 "export_kind": "audio_dubbed",
                 "output_format": "mp3",
-                "tts_engine": "edge",
-                "voice": "ar-EG-ShakirNeural",
+                "tts_engine": "gemini",
+                "voice": "Charon",
             },
         )
         audio_done = _wait_job(client, start_audio.json()["job_id"])
@@ -330,7 +331,7 @@ def test_failed_merge_leaves_no_orphan_script_or_srt(tmp_path: Path) -> None:
         router_factory=lambda: LLMRouter({"gemini": llm}),
         transcript_api_cls=_TimedFakeApi,
         http_get_json=lambda _u, _t: {"title": "Fail Merge"},
-        communicator_factory=lambda text, voice, rate: _FakeWavEdge(text, voice, rate=rate, calls=tts_calls),
+        gemini_tts_client=FakeGeminiTTSClient(counter=tts_calls),
         cache_root=out_dir / "_live_cache",
         auto_fit_duration=False,
     )
@@ -348,8 +349,8 @@ def test_failed_merge_leaves_no_orphan_script_or_srt(tmp_path: Path) -> None:
                 "url": "https://youtu.be/dQw4w9WgXcQ",
                 "export_kind": "video_dubbed",
                 "output_format": "mp4",
-                "tts_engine": "edge",
-                "voice": "ar-EG-ShakirNeural",
+                "tts_engine": "gemini",
+                "voice": "Charon",
             },
         )
         done = _wait_job(client, start.json()["job_id"])
@@ -402,6 +403,8 @@ def test_job_retry_endpoint_resumes_from_cache_and_keys_reset_sessions(
     monkeypatch.setattr(ls, "get_env_file_path", lambda: fake_env)
     monkeypatch.setattr("src.paths.get_env_file_path", lambda: fake_env)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY_2", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY_3", raising=False)
 
     llm = _FakeLLM()
     tts_calls: list[int] = []
@@ -424,7 +427,7 @@ def test_job_retry_endpoint_resumes_from_cache_and_keys_reset_sessions(
         router_factory=lambda: LLMRouter({"gemini": llm}),
         transcript_api_cls=_TimedFakeApi,
         http_get_json=lambda _u, _t: {"title": "Retry Lab"},
-        communicator_factory=lambda text, voice, rate: _FakeWavEdge(text, voice, rate=rate, calls=tts_calls),
+        gemini_tts_client=FakeGeminiTTSClient(counter=tts_calls),
         cache_root=out_dir / "_live_cache",
         auto_fit_duration=False,
     )
@@ -443,8 +446,8 @@ def test_job_retry_endpoint_resumes_from_cache_and_keys_reset_sessions(
                 "url": "https://youtu.be/dQw4w9WgXcQ",
                 "export_kind": "video_dubbed",
                 "output_format": "mp4",
-                "tts_engine": "edge",
-                "voice": "ar-EG-ShakirNeural",
+                "tts_engine": "gemini",
+                "voice": "Charon",
             },
         )
         assert start.status_code == 200
@@ -469,18 +472,26 @@ def test_job_retry_endpoint_resumes_from_cache_and_keys_reset_sessions(
         # Unknown job retry -> 404
         assert client.post("/api/jobs/nonexistent99/retry").status_code == 404
 
-        # Saving GEMINI_API_KEY closes stale sessions, encrypts at rest, and returns default_voice='Charon'
+        # Saving multiple Google AI Studio keys closes stale sessions, encrypts at rest, and updates count
         key_resp = client.post(
             "/api/system/keys",
-            json={"values": {"GEMINI_API_KEY": "test-dummy-value-12345"}},
+            json={
+                "values": {
+                    "GEMINI_API_KEY": "test-dummy-value-12345",
+                    "GEMINI_API_KEY_2": "test-backup-key-67890",
+                }
+            },
         )
         assert key_resp.status_code == 200
         key_data = key_resp.json()
         assert key_data["default_voice"] == "Charon"
+        assert key_data["configured_key_count"] == 2
         assert key_data["encryption_backend"]
         assert key_data["keys"]["GEMINI_API_KEY"]["encrypted"] is True
+        assert key_data["keys"]["GEMINI_API_KEY_2"]["encrypted"] is True
         raw_env = fake_env.read_text(encoding="utf-8")
         assert "test-dummy-value-12345" not in raw_env
+        assert "test-backup-key-67890" not in raw_env
         assert ("enc:dpapi:" in raw_env) or ("enc:fernet:" in raw_env)
         assert len(sess_mgr._sessions) == 0
 
@@ -554,7 +565,7 @@ def test_video_dubbed_runs_download_and_dubbing_in_parallel(tmp_path: Path) -> N
         router_factory=lambda: LLMRouter({"gemini": _BarrierLLM()}),
         transcript_api_cls=_TimedFakeApi,
         http_get_json=lambda _u, _t: {"title": "Parallel Lab"},
-        communicator_factory=lambda text, voice, rate: _FakeWavEdge(text, voice, rate=rate, calls=tts_calls),
+        gemini_tts_client=FakeGeminiTTSClient(counter=tts_calls),
         cache_root=out_dir / "_live_cache",
         auto_fit_duration=False,
     )
@@ -572,8 +583,8 @@ def test_video_dubbed_runs_download_and_dubbing_in_parallel(tmp_path: Path) -> N
                 "url": "https://youtu.be/dQw4w9WgXcQ",
                 "export_kind": "video_dubbed",
                 "output_format": "mp4",
-                "tts_engine": "edge",
-                "voice": "ar-EG-ShakirNeural",
+                "tts_engine": "gemini",
+                "voice": "Charon",
             },
         )
         assert start.status_code == 200

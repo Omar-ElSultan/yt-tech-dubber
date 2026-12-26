@@ -63,7 +63,7 @@ def test_system_keys_endpoints_mask_secrets_persist_env_and_enforce_origin(
     monkeypatch.setattr(paths, "get_env_file_path", lambda: env_file)
     monkeypatch.setattr(live_server, "get_env_file_path", lambda: env_file)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY_2", raising=False)
 
     app = live_server.create_live_app(output_dir=tmp_path / "out")
     with TestClient(app) as client:

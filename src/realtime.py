@@ -12,7 +12,7 @@ import uuid
 from concurrent.futures import CancelledError as FutureCancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from src.diagnostics import log_event, log_issue
 from src.llm_router import LLMRouter
@@ -45,6 +45,11 @@ from src.tts import (
 DEFAULT_LIVE_CACHE_DIR = Path("outputs") / "_live_cache"
 DEFAULT_LOOKAHEAD_SEGMENTS = 2
 
+WINDOW_PROFILES: dict[str, dict[str, float | int]] = {
+    "live": {"min_window_sec": 32.0, "max_window_sec": 48.0, "max_chars": 1100},
+    "export": {"min_window_sec": 95.0, "max_window_sec": 125.0, "max_chars": 2400},
+}
+
 
 @dataclass
 class _SegmentSlot:
@@ -66,14 +71,15 @@ class LiveDubbingSession:
         title: str,
         segments: list[TimedSegment],
         router: LLMRouter,
-        provider: ProviderName = ProviderName.AUTO,
+        provider: ProviderName = ProviderName.GEMINI,
         style: ArabicStyle = ArabicStyle.EGYPTIAN,
-        tts_engine: TTSEngine = TTSEngine.AUTO,
+        tts_engine: TTSEngine = TTSEngine.GEMINI,
         voice: str | None = None,
         rate: int | str = DEFAULT_SPEECH_RATE,
+        window_profile: str = "live",
         cache_root: Path = DEFAULT_LIVE_CACHE_DIR,
-        communicator_factory: Callable[..., Any] | None = None,
         gemini_tts_client: Any = None,
+        gemini_tts_clients: Sequence[Any] | None = None,
         auto_fit_duration: bool = True,
     ) -> None:
         self.session_id = session_id
@@ -85,13 +91,14 @@ class LiveDubbingSession:
         self.tts_engine = tts_engine
         self.voice = (voice or "").strip() or default_voice_for_env()
         self.rate = format_speech_rate(rate)
+        self.window_profile = window_profile if window_profile in WINDOW_PROFILES else "live"
         self._router = router
-        self._communicator_factory = communicator_factory
         self._gemini_tts_client = gemini_tts_client
+        self._gemini_tts_clients = gemini_tts_clients
         self._auto_fit_duration = auto_fit_duration
 
         cache_fingerprint = hashlib.sha1(
-            f"{video_id}|{style.value}|{tts_engine.value}|{self.voice}|{self.rate}".encode("utf-8")
+            f"{video_id}|{self.window_profile}|{style.value}|{self.voice}|{self.rate}".encode("utf-8")
         ).hexdigest()[:12]
         self.cache_dir = Path(cache_root) / f"{video_id}_{cache_fingerprint}"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -152,8 +159,8 @@ class LiveDubbingSession:
         try:
             data = json.loads(lock_file.read_text(encoding="utf-8"))
             eng_raw = str(data.get("engine") or "").strip().lower()
-            if eng_raw in (TTSEngine.GEMINI.value, TTSEngine.EDGE.value):
-                self._locked_tts_engine = TTSEngine(eng_raw)
+            if eng_raw == TTSEngine.GEMINI.value:
+                self._locked_tts_engine = TTSEngine.GEMINI
             voice_raw = str(data.get("voice") or "").strip()
             if voice_raw:
                 self._locked_voice = voice_raw
@@ -378,7 +385,6 @@ class LiveDubbingSession:
                 return
             slot.status = SegmentStatus.PROCESSING
             trans_future = self._translation_futures.pop(index, None)
-            locked_engine = self._locked_tts_engine
             locked_voice = self._locked_voice
             locked_model = self._locked_gemini_model
 
@@ -401,20 +407,9 @@ class LiveDubbingSession:
                 for ahead in range(index + 1, min(len(self.segments), index + 4)):
                     self._schedule_translation_locked(ahead)
 
-            if locked_engine == TTSEngine.EDGE:
-                eff_engine = TTSEngine.EDGE
-                eff_voice = locked_voice or self.voice
-                eff_model = None
-            elif locked_engine == TTSEngine.GEMINI:
-                # Allow AUTO fallback ONLY if Gemini hits a fatal/quota failure,
-                # after which we permanently lock onto Edge for the rest of this video.
-                eff_engine = TTSEngine.GEMINI if self.tts_engine == TTSEngine.GEMINI else TTSEngine.AUTO
-                eff_voice = locked_voice or self.voice
-                eff_model = locked_model
-            else:
-                eff_engine = self.tts_engine
-                eff_voice = locked_voice or self.voice
-                eff_model = None
+            eff_engine = TTSEngine.GEMINI
+            eff_voice = locked_voice or self.voice
+            eff_model = locked_model
 
             if self._stop_event.is_set():
                 return
@@ -428,8 +423,8 @@ class LiveDubbingSession:
                 rate=self.rate,
                 tts_engine=eff_engine,
                 style=self.style,
-                communicator_factory=self._communicator_factory,
                 gemini_client=self._gemini_tts_client,
+                gemini_clients=self._gemini_tts_clients,
                 preferred_model=eff_model,
                 result_meta=tts_meta,
             )
@@ -437,33 +432,27 @@ class LiveDubbingSession:
             if self._stop_event.is_set():
                 return
 
-            winning_engine_str = (tts_meta.get("engine") or "").strip().lower()
             winning_voice = (tts_meta.get("voice") or "").strip()
             winning_model = (tts_meta.get("model") or "").strip()
             with self._lock:
                 lock_changed = False
-                if winning_engine_str in (TTSEngine.GEMINI.value, TTSEngine.EDGE.value):
-                    new_engine = TTSEngine(winning_engine_str)
-                    if self._locked_tts_engine != new_engine or (
-                        winning_voice and self._locked_voice != winning_voice
-                    ):
-                        lock_changed = True
-                        log_event(
-                            "realtime_voice",
-                            f"Locked session {self.session_id} voice",
-                            extra={
-                                "video_id": self.video_id,
-                                "segment": index,
-                                "engine": new_engine.value,
-                                "voice": winning_voice or eff_voice,
-                                "prev_engine": self._locked_tts_engine.value if self._locked_tts_engine else "none",
-                                "prev_voice": self._locked_voice or "none",
-                            },
-                        )
-                    self._locked_tts_engine = new_engine
-                if winning_voice and self._locked_voice != winning_voice:
-                    self._locked_voice = winning_voice
+                if self._locked_tts_engine != TTSEngine.GEMINI:
+                    self._locked_tts_engine = TTSEngine.GEMINI
                     lock_changed = True
+                if winning_voice and self._locked_voice != winning_voice:
+                    lock_changed = True
+                    log_event(
+                        "realtime_voice",
+                        f"Locked session {self.session_id} voice",
+                        extra={
+                            "video_id": self.video_id,
+                            "segment": index,
+                            "engine": TTSEngine.GEMINI.value,
+                            "voice": winning_voice,
+                            "model": winning_model or "default",
+                        },
+                    )
+                    self._locked_voice = winning_voice
                 if winning_model and self._locked_gemini_model != winning_model:
                     self._locked_gemini_model = winning_model
                     lock_changed = True
@@ -552,44 +541,45 @@ class LiveSessionManager:
         router_factory: Callable[[], LLMRouter] = LLMRouter.from_env,
         transcript_api_cls: Any = None,
         http_get_json: Callable[[str, float], dict[str, Any]] | None = None,
-        communicator_factory: Callable[..., Any] | None = None,
         gemini_tts_client: Any = None,
+        gemini_tts_clients: Sequence[Any] | None = None,
         cache_root: Path = DEFAULT_LIVE_CACHE_DIR,
         auto_fit_duration: bool = True,
     ) -> None:
         self._router_factory = router_factory
         self._transcript_api_cls = transcript_api_cls
         self._http_get_json = http_get_json
-        self._communicator_factory = communicator_factory
         self._gemini_tts_client = gemini_tts_client
+        self._gemini_tts_clients = gemini_tts_clients
         self._cache_root = cache_root
         self._auto_fit_duration = auto_fit_duration
 
         self._lock = threading.Lock()
         self._sessions: dict[str, LiveDubbingSession] = {}
-        self._key_to_session_id: dict[tuple[str, str, str, str, str, str], str] = {}
+        self._key_to_session_id: dict[tuple[str, str, str, str, str], str] = {}
 
     def create_or_get_session(
         self,
         *,
         url: str,
-        provider: ProviderName = ProviderName.AUTO,
+        provider: ProviderName = ProviderName.GEMINI,
         style: ArabicStyle = ArabicStyle.EGYPTIAN,
-        tts_engine: TTSEngine = TTSEngine.AUTO,
+        tts_engine: TTSEngine = TTSEngine.GEMINI,
         voice: str | None = None,
         rate: int | str = DEFAULT_SPEECH_RATE,
         start_time: float = 0.0,
+        window_profile: str = "live",
         cues: list[TranscriptCue] | None = None,
         title: str | None = None,
     ) -> LiveDubbingSession:
         video_id = extract_video_id(url)
         resolved_voice = (voice or "").strip() or default_voice_for_env()
         formatted_rate = format_speech_rate(rate)
+        resolved_profile = window_profile if window_profile in WINDOW_PROFILES else "live"
         dedup_key = (
             video_id,
-            provider.value,
+            resolved_profile,
             style.value,
-            tts_engine.value,
             resolved_voice,
             formatted_rate,
         )
@@ -610,7 +600,13 @@ class LiveSessionManager:
             if cues
             else fetch_transcript_cues(video_id, api_cls=self._transcript_api_cls)
         )
-        segments = group_cues_into_segments(resolved_cues)
+        profile_cfg = WINDOW_PROFILES[resolved_profile]
+        segments = group_cues_into_segments(
+            resolved_cues,
+            min_window_sec=float(profile_cfg["min_window_sec"]),
+            max_window_sec=float(profile_cfg["max_window_sec"]),
+            max_chars=int(profile_cfg["max_chars"]),
+        )
         if not segments:
             raise RuntimeError(f"No playable timestamped transcript segments found for '{video_id}'.")
 
@@ -626,9 +622,10 @@ class LiveSessionManager:
             tts_engine=tts_engine,
             voice=resolved_voice,
             rate=formatted_rate,
+            window_profile=resolved_profile,
             cache_root=self._cache_root,
-            communicator_factory=self._communicator_factory,
             gemini_tts_client=self._gemini_tts_client,
+            gemini_tts_clients=self._gemini_tts_clients,
             auto_fit_duration=self._auto_fit_duration,
         )
 

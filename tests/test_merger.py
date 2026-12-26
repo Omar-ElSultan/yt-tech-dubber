@@ -98,6 +98,65 @@ def test_format_srt_timestamp_and_generate_srt(tmp_path: Path) -> None:
     assert "2\n00:00:02,500 --> 00:00:04,000\nهنا بنربط AI Agents." in text
 
 
+def test_generate_srt_splits_long_export_batch_proportionally(tmp_path: Path) -> None:
+    long_arabic = (
+        "أهلاً بيكم النهارده هنتكلم بالتفصيل عن Google AI Studio وكيفية تشغيله على المشاريع العملية. "
+        "أول خطوة بنعملها هي تجهيز مفتاح API وتأمينه بشكل مشفر على الجهاز. "
+        "بعد كده بنقسّم الفيديو لمقاطع متوازنة لمدة دقيقتين عشان نقلل استهلاك الحصة اليومية 6 أضعاف. "
+        "وفي النهاية بنركّب الصوت مع الفيديو وبنطلع ملف ترجمة عربي واضح ومقسم على جمل قصيرة وسهلة القراءة."
+    )
+    seg = DubbedSegment(
+        index=0,
+        start=10.0,
+        end=110.0,
+        source_text="Long export batch",
+        arabic_text=long_arabic,
+        audio_path=tmp_path / "batch.wav",
+        audio_duration=95.0,
+        provider="gemini",
+    )
+    srt_path = generate_srt([seg], tmp_path / "batch.srt")
+    blocks = [b for b in srt_path.read_text(encoding="utf-8").strip().split("\n\n") if b.strip()]
+    assert len(blocks) >= 3
+    assert blocks[0].splitlines()[1].startswith("00:00:10,000 --> ")
+    assert blocks[-1].splitlines()[1].endswith("--> 00:01:50,000")
+
+
+def _parse_srt_ms(ts: str) -> int:
+    hms, ms = ts.split(",")
+    hh, mm, ss = (int(part) for part in hms.split(":"))
+    return ((hh * 3600) + (mm * 60) + ss) * 1000 + int(ms)
+
+
+def test_generate_srt_clamps_overlaps_and_keeps_all_dense_text_strictly_increasing(
+    tmp_path: Path,
+) -> None:
+    dense_text = " ".join(f"كلمة{i}." for i in range(1, 22))
+    segs = [
+        DubbedSegment(0, 1.0, 5.0, "a", "أول مقطع متداخل", tmp_path / "a.wav", 4.0, "gemini"),
+        DubbedSegment(1, 3.0, 3.01, "b", dense_text, tmp_path / "b.wav", 0.01, "gemini"),
+    ]
+    srt_path = generate_srt(segs, tmp_path / "clamped.srt")
+    blocks = [b for b in srt_path.read_text(encoding="utf-8").strip().split("\n\n") if b.strip()]
+    assert len(blocks) >= 2
+
+    prev_end = -1
+    all_cue_texts: list[str] = []
+    for block in blocks:
+        lines = block.splitlines()
+        start_s, end_s = lines[1].split(" --> ")
+        start_ms, end_ms = _parse_srt_ms(start_s), _parse_srt_ms(end_s)
+        assert start_ms >= prev_end
+        assert end_ms > start_ms
+        prev_end = end_ms
+        all_cue_texts.append(" ".join(lines[2:]))
+
+    combined = " ".join(all_cue_texts)
+    assert "أول مقطع متداخل" in combined
+    for i in range(1, 22):
+        assert f"كلمة{i}." in combined
+
+
 def test_build_aligned_dub_track_preserves_timing_and_handles_overlap(tmp_path: Path) -> None:
     seg0_wav = _write_tone_wav(tmp_path / "s0.wav", 1.0, freq_hz=440.0, amp=0.6)
     seg1_wav = _write_tone_wav(tmp_path / "s1.wav", 1.0, freq_hz=660.0, amp=0.6)

@@ -42,25 +42,100 @@ def format_srt_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
 
 
+_SRT_LONG_SEG_THRESHOLD_SEC = 18.0
+_SRT_TARGET_CUE_CHARS = 135
+_SRT_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!؟?،,\n])\s+")
+
+
+def _split_long_srt_text(text: str, target_chars: int = _SRT_TARGET_CUE_CHARS) -> list[str]:
+    """Split a long dubbed batch into readable subtitle cues at sentence/comma/word boundaries."""
+    cleaned = re.sub(r"\n\s*\n+", "\n", (text or "").replace("\r\n", "\n").strip())
+    if not cleaned:
+        return []
+    if len(cleaned) <= target_chars:
+        return [cleaned]
+
+    parts = [p.strip() for p in _SRT_SENTENCE_SPLIT_RE.split(cleaned) if p.strip()]
+    cues: list[str] = []
+    current = ""
+    for part in parts:
+        if len(part) > target_chars:
+            if current:
+                cues.append(current)
+                current = ""
+            words = part.split()
+            wbuf = ""
+            for w in words:
+                cand = f"{wbuf} {w}" if wbuf else w
+                if len(cand) <= target_chars:
+                    wbuf = cand
+                else:
+                    if wbuf:
+                        cues.append(wbuf)
+                    wbuf = w
+            if wbuf:
+                cues.append(wbuf)
+            continue
+
+        cand = f"{current} {part}" if current else part
+        if len(cand) <= target_chars:
+            current = cand
+        else:
+            if current:
+                cues.append(current)
+            current = part
+    if current:
+        cues.append(current)
+    return cues
+
+
 def generate_srt(segments: list[DubbedSegment], srt_path: Path | str) -> Path:
-    """Write a UTF-8 SubRip (.srt) subtitle file from dubbed timestamped segments."""
+    """Write a non-overlapping UTF-8 SubRip (.srt) subtitle file with proportional long-batch splitting."""
     out_path = Path(srt_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ordered = sorted(segments, key=lambda s: (s.start, s.index))
 
     blocks: list[str] = []
     cue_num = 1
+    prev_end_ms = 0
     for seg in ordered:
         # Collapse blank lines inside a cue so SRT parsers never split a single block
         text = re.sub(r"\n\s*\n+", "\n", (seg.arabic_text or "").replace("\r\n", "\n").strip())
         if not text:
             continue
-        start = max(0.0, float(seg.start))
-        end = max(start + 0.5, float(seg.end))
-        blocks.append(
-            f"{cue_num}\n{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}\n{text}"
-        )
-        cue_num += 1
+        start_ms = max(prev_end_ms, max(0, int(round(float(seg.start) * 1000.0))))
+        raw_end_ms = int(round(float(seg.end) * 1000.0))
+        end_ms = max(start_ms + 500, raw_end_ms)
+        span_ms = end_ms - start_ms
+
+        if span_ms > int(_SRT_LONG_SEG_THRESHOLD_SEC * 1000) and len(text) > _SRT_TARGET_CUE_CHARS:
+            sub_cues = _split_long_srt_text(text)
+            if len(sub_cues) > span_ms:
+                sub_cues = [text]
+            weights = [max(1, len(c)) for c in sub_cues]
+            total_weight = sum(weights)
+            cum_weight = 0
+            cursor_ms = start_ms
+            for i, sub_text in enumerate(sub_cues):
+                cum_weight += weights[i]
+                if i + 1 == len(sub_cues):
+                    cue_end_ms = end_ms
+                else:
+                    remaining_cues = len(sub_cues) - i - 1
+                    prop_end_ms = start_ms + int(round(span_ms * (cum_weight / float(total_weight))))
+                    # Guarantee strictly positive duration for current cue and every remaining cue
+                    cue_end_ms = max(cursor_ms + 1, min(end_ms - remaining_cues, prop_end_ms))
+                blocks.append(
+                    f"{cue_num}\n{format_srt_timestamp(cursor_ms / 1000.0)} --> {format_srt_timestamp(cue_end_ms / 1000.0)}\n{sub_text}"
+                )
+                cue_num += 1
+                cursor_ms = cue_end_ms
+        else:
+            blocks.append(
+                f"{cue_num}\n{format_srt_timestamp(start_ms / 1000.0)} --> {format_srt_timestamp(end_ms / 1000.0)}\n{text}"
+            )
+            cue_num += 1
+        prev_end_ms = end_ms
 
     content = "\n\n".join(blocks) + ("\n" if blocks else "")
     out_path.write_text(content, encoding="utf-8")

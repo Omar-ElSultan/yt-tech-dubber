@@ -18,28 +18,31 @@ from build_release import (
 )
 
 APP_NAME = "Omar ElSultan dubber"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.2.0"
 DIST_ROOT = REPO_ROOT / "dist"
 BUILD_ROOT = REPO_ROOT / "build"
 APP_DIST_DIR = DIST_ROOT / APP_NAME
 ISS_PATH = REPO_ROOT / "installer" / "OmarElSultanDubber.iss"
-SETUP_EXE_PATH = DIST_ROOT / "OmarElSultanDubber-v2.1-Setup.exe"
+SETUP_EXE_PATH = DIST_ROOT / "OmarElSultanDubber-v2.2-Setup.exe"
 
-QUICKSTART_AR = """Omar ElSultan dubber v2.1.2 — دليل البدء السريع
+QUICKSTART_AR = """Omar ElSultan dubber v2.2 — نسخة Google AI Studio
 
 1. بعد التثبيت، افتح البرنامج من اختصار سطح المكتب أو قائمة Start.
 2. يفحص البرنامج تلقائياً الأدوات المطلوبة (FFmpeg و FFprobe و Microsoft Edge WebView2):
    - إذا كانت أي أداة غير موجودة على جهازك، يحمّلها ويثبّتها تلقائياً مع شريط تقدم واضح داخل التطبيق.
-3. أضف مفتاح الذكاء الاصطناعي المجاني الخاص بك من داخل التطبيق:
-   - اضغط أيقونة الإعدادات (أعلى اليسار) -> قسم "مفاتيح الذكاء الاصطناعي".
-   - أضف مفتاح Google Gemini المجاني (موصى به للصوت المصري الطبيعي) أو Groq / OpenRouter / NVIDIA NIM.
+3. أضف مفتاح Google AI Studio API المجاني من داخل التطبيق:
+   - اضغط أيقونة الإعدادات (أعلى اليسار) -> قسم "مفاتيح Google AI Studio API".
+   - احصل على مفتاح مجاني من: https://aistudio.google.com/apikey
+   - يمكنك إضافة حتى 3 مفاتيح من مشاريع مختلفة للتبديل التلقائي ومضاعفة الحصة اليومية للصوت.
    - اضغط "حفظ المفاتيح". تُحفظ مفاتيحك محلياً بشكل مشفّر (Windows DPAPI) داخل %LOCALAPPDATA%\\Omar ElSultan dubber\\.env.
-4. سجل المشاكل واللوجز:
+4. تقليل استهلاك الحصة:
+   - في تبويب "التحميل والدمج"، يتم تجميع الفيديو في دفعات ~2 دقيقة لتقليل استهلاك حصة Gemini TTS نحو 6 أضعاف، مع تقسيم الترجمة (.srt) تلقائياً لجمل متزامنة.
+5. سجل المشاكل واللوجز:
    - يُحفظ تلقائياً في %LOCALAPPDATA%\\Omar ElSultan dubber\\logs\\ (ملفي app.log و issues.log مع السبب والحل المقترح لكل مشكلة).
    - يمكنك فتح المجلد بضغطة واحدة من زر "سجل المشاكل واللوجز" داخل إعدادات التطبيق.
-5. المخرجات (الفيديوهات والملفات الصوتية والترجمة) تُحفظ افتراضياً في:
+6. المخرجات (الفيديوهات والملفات الصوتية والترجمة) تُحفظ افتراضياً في:
    Videos\\Omar ElSultan dubber
-6. إضافة Chrome (اختيارية):
+7. إضافة Chrome (اختيارية):
    - افتح chrome://extensions -> فعّل Developer mode -> Load unpacked -> اختر مجلد chrome_extension
      (يمكنك فتحه بضغطة واحدة من زر "مجلد إضافة Chrome" داخل إعدادات التطبيق).
 """
@@ -103,7 +106,7 @@ def run_pyinstaller(icon_path: Path) -> None:
         "src.diagnostics",
     ):
         cmd.extend(["--hidden-import", mod])
-    for excl in EXCLUDED_MODULES:
+    for excl in (*EXCLUDED_MODULES, "edge_tts", "openai"):
         cmd.extend(["--exclude-module", excl])
     cmd.append(str(REPO_ROOT / "desktop_app.py"))
 

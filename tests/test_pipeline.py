@@ -14,27 +14,25 @@ from src.models import (
     ProviderName,
 )
 from src.pipeline import DubbingPipeline, translate_chunks
-from tests.conftest import FakeCommunicate, FakeProvider, FakeSnippet
+from tests.conftest import FakeGeminiTTSClient, FakeProvider, FakeSnippet
 
 
-def test_translate_chunks_demotes_rate_limited_provider_across_remaining_chunks() -> None:
-    # Chunk 1 hits 429 on Gemini -> falls back to Groq.
-    # Chunks 2 & 3 should go straight to Groq without hammering Gemini again!
-    gemini = FakeProvider(
+def test_translate_chunks_demotes_rate_limited_key_across_remaining_chunks() -> None:
+    key1 = FakeProvider(
         "gemini",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
         [ProviderRateLimitError("429 quota exceeded")],
     )
-    groq = FakeProvider(
-        "groq",
-        "llama-3.3-70b-versatile",
+    key2 = FakeProvider(
+        "gemini_key2",
+        "gemini-3.5-flash-lite",
         [
             "**الجزء الأول** عن `AI Agents`.",
             "- الجزء الثاني عن `Docker`.",
             "الجزء الثالث عن `MCP`.",
         ],
     )
-    router = LLMRouter(providers={"gemini": gemini, "groq": groq})
+    router = LLMRouter(providers={"gemini": key1, "gemini_key2": key2})
 
     progress_events: list[tuple[int, int, str]] = []
     script, providers_used, failures = translate_chunks(
@@ -46,26 +44,26 @@ def test_translate_chunks_demotes_rate_limited_provider_across_remaining_chunks(
         on_chunk_progress=lambda i, total, provider: progress_events.append((i, total, provider)),
     )
 
-    assert len(gemini.calls) == 1  # Not hammered on chunks 2 and 3!
-    assert len(groq.calls) == 3
+    assert len(key1.calls) == 1  # Not hammered on chunks 2 and 3!
+    assert len(key2.calls) == 3
     assert len(failures) == 1
-    assert providers_used == ("groq",)
-    assert progress_events == [(1, 3, "groq"), (2, 3, "groq"), (3, 3, "groq")]
+    assert providers_used == ("gemini_key2",)
+    assert progress_events == [(1, 3, "gemini_key2"), (2, 3, "gemini_key2"), (3, 3, "gemini_key2")]
     assert "*" not in script and "`" not in script
     assert "AI Agents" in script and "Docker" in script and "MCP" in script
 
 
 def test_translate_chunks_runs_synthesis_pass_and_emits_callback_for_multi_chunk_summary() -> None:
-    groq = FakeProvider(
-        "groq",
-        "llama-3.3-70b-versatile",
+    key1 = FakeProvider(
+        "gemini",
+        "gemini-3.5-flash-lite",
         [
             "ملخص الجزء الأول عن Prompt و RAG.",
             "ملخص الجزء الثاني عن Model Routing.",
             "الملخص النهائي الشامل عن Prompt و RAG و Model Routing.",
         ],
     )
-    router = LLMRouter(providers={"groq": groq})
+    router = LLMRouter(providers={"gemini": key1})
     synthesis_notified = False
 
     def _on_synth() -> None:
@@ -77,14 +75,14 @@ def test_translate_chunks_runs_synthesis_pass_and_emits_callback_for_multi_chunk
         chunks=["Chunk 1.", "Chunk 2."],
         mode=DubbingMode.SUMMARY,
         style=ArabicStyle.MSA,
-        preferred_provider=ProviderName.GROQ,
+        preferred_provider=ProviderName.GEMINI,
         on_synthesizing_summary=_on_synth,
     )
 
     assert synthesis_notified is True
-    assert len(groq.calls) == 3
+    assert len(key1.calls) == 3
     assert script == "الملخص النهائي الشامل عن Prompt و RAG و Model Routing."
-    assert providers_used == ("groq",)
+    assert providers_used == ("gemini",)
 
 
 def test_pipeline_runs_fetching_translating_synthesizing_and_persists_outputs(tmp_path: Path) -> None:
@@ -96,7 +94,7 @@ def test_pipeline_runs_fetching_translating_synthesizing_and_persists_outputs(tm
         providers={
             "gemini": FakeProvider(
                 "gemini",
-                "gemini-2.5-flash",
+                "gemini-3.5-flash-lite",
                 ["**النهارده** هنتكلم عن `MCP` و `AI Agents` مع `CLI` Workflow."],
             )
         }
@@ -106,16 +104,16 @@ def test_pipeline_runs_fetching_translating_synthesizing_and_persists_outputs(tm
         router=router,
         transcript_api_cls=FakeTranscriptApi,
         http_get_json=lambda url, timeout: {"title": "MCP Agents Explained"},
-        communicator_factory=FakeCommunicate,
+        gemini_tts_client=FakeGeminiTTSClient(),
     )
 
     updates: list[ProgressUpdate] = []
     request = DubbingRequest(
         url="https://youtu.be/dQw4w9WgXcQ",
-        provider=ProviderName.AUTO,
+        provider=ProviderName.GEMINI,
         mode=DubbingMode.FULL,
         style=ArabicStyle.EGYPTIAN,
-        voice="ar-EG-ShakirNeural",
+        voice="Charon",
         rate="+5%",
         output_dir=tmp_path,
     )

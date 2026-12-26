@@ -22,13 +22,15 @@ _HANDLERS_BY_PATH: dict[str, logging.Logger] = {}
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"AIza[0-9A-Za-z_\-]{10,}"), "[REDACTED]"),
-    (re.compile(r"AQ\.Ab8[0-9A-Za-z_\-]{10,}"), "[REDACTED]"),
+    (re.compile(r"AQ\.[0-9A-Za-z_.\-]{12,}"), "[REDACTED]"),
     (re.compile(r"sk-or-v1-[0-9a-fA-F]{10,}"), "[REDACTED]"),
     (re.compile(r"gsk_[0-9A-Za-z_\-]{10,}"), "[REDACTED]"),
     (re.compile(r"nvapi-[0-9A-Za-z_\-]{10,}"), "[REDACTED]"),
     (re.compile(r"fai_[0-9A-Za-z_\-]{10,}"), "[REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}"), "[REDACTED]"),
     (re.compile(r"enc:(?:dpapi|fernet):[A-Za-z0-9+/=_\-]{8,}"), "[REDACTED]"),
+    (re.compile(r"([?&]key=)[^&\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(x-goog-api-key['\":\s]+)[^\s'\",}]+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
 )
 
@@ -45,32 +47,56 @@ def diagnose_error(component: str, error_text: str) -> tuple[str, str]:
     """Return (possible_cause_ar, suggested_solution_ar) matched from the error details."""
     haystack = f"{component} {error_text}".lower()
 
-    if any(m in haystack for m in ("1006", "connectionclosedbeforeaudio", "noaudioreceived", "edge tts", "edge-tts")):
-        return (
-            "ضغط أو حظر مؤقت من خدمة Microsoft Edge TTS أثناء توليد الصوت.",
-            "أضف مفتاح Google Gemini المجاني من الإعدادات لصوت مصري أثبت وأسرع، أو انتظر دقيقة واضغط «إعادة المحاولة» (المقاطع المنجزة محفوظة).",
+    if any(
+        m in haystack
+        for m in (
+            "generaterequestsperday",
+            "per day",
+            "per_day",
+            "limit: 10",
+            "gemini-2.5-flash-tts",
+            "gemini-3.8-flash-tts",
+            "انتهت الحصة اليومية",
         )
-    if any(m in haystack for m in ("api_key_invalid", "unauthenticated", "invalid api key")) or (
-        ("401" in haystack or "403" in haystack) and any(p in haystack for p in ("gemini", "groq", "openai", "openrouter", "nvidia", "freeai", "keys"))
     ):
         return (
-            "مفتاح الـ API غير صحيح أو منتهي الصلاحية أو غير مسموح له بالوصول للخدمة.",
-            "افتح الإعدادات -> مفاتيح الذكاء الاصطناعي وأعد إدخال مفتاح صالح، ثم اضغط «حفظ المفاتيح».",
+            "انتهت الحصة اليومية المجانية لصوت Google AI Studio (10 طلبات يومياً لكل موديل على كل مفتاح).",
+            "افتح الإعدادات وأضف مفتاح Google AI Studio احتياطي (المفتاح 2 أو 3 من مشروع آخر في aistudio.google.com) لمضاعفة الحصة والتبديل التلقائي، أو انتظر تجديد الحصة اليومية.",
+        )
+    if any(
+        m in haystack
+        for m in (
+            "api_key_invalid",
+            "unauthenticated",
+            "invalid api key",
+            "مفتاح google ai studio غير صالح",
+        )
+    ) or (("401" in haystack or "403" in haystack) and any(p in haystack for p in ("gemini", "google", "keys", "tts"))):
+        return (
+            "مفتاح Google AI Studio غير صحيح أو منتهي الصلاحية أو غير مفعّل.",
+            "افتح الإعدادات -> مفاتيح Google AI Studio وتأكد من نسخ المفتاح الصحيح من aistudio.google.com/apikey ثم اضغط «حفظ المفاتيح».",
         )
     if any(m in haystack for m in ("429", "resource_exhausted", "rate limit", "rate-limit", "quota")):
         return (
-            "تم تجاوز حد الطلبات المؤقت (Rate Limit / Quota) لمزود الذكاء الاصطناعي.",
-            "انتظر دقيقة وجرّب مرة أخرى، أو أضف مزوداً مجانياً ثانياً (مثل Groq أو OpenRouter أو NVIDIA NIM) ليتم التبديل التلقائي.",
+            "تم تجاوز حد الطلبات في الدقيقة (RPM) على Google AI Studio مؤقتاً.",
+            "انتظر بضع ثوانٍ واضغط «إعادة المحاولة»، أو أضف مفتاح Google AI Studio احتياطي في الإعدادات للتبديل التلقائي.",
         )
     if any(m in haystack for m in ("transcriptsdisabled", "notranscriptfound", "videounavailable", "no playable timestamped transcript")):
         return (
             "الفيديو لا يحتوي على ترجمة نصية إنجليزية (Captions) متاحة أو غير متاح للعامة.",
             "تأكد أن الفيديو عام ويحتوي على ترجمة إنجليزية (ولو تلقائية) على YouTube.",
         )
-    if any(m in haystack for m in ("no ai providers are configured", "allprovidersfailederror", "all configured ai providers failed")):
+    if any(
+        m in haystack
+        for m in (
+            "no ai providers are configured",
+            "لا يوجد مفتاح google ai studio",
+            "gemini_api_key",
+        )
+    ):
         return (
-            "لا توجد مزودات ذكاء اصطناعي مفعّلة أو جميع المزودات فشلت مؤقتاً.",
-            "افتح الإعدادات وأضف مفتاحاً واحداً على الأقل (موصى به: Gemini)، وتحقق من الاتصال بالإنترنت.",
+            "لم يتم إعداد أي مفتاح Google AI Studio (GEMINI_API_KEY).",
+            "افتح الإعدادات وأضف مفتاح Google AI Studio المجاني من aistudio.google.com/apikey.",
         )
     if any(m in haystack for m in ("dpapi", "fernet", "decrypt", "secrets")):
         return (

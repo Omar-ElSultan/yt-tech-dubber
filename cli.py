@@ -33,8 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--provider",
         choices=[p.value for p in ProviderName],
-        default=ProviderName.AUTO.value,
-        help="Primary AI provider (automatic fallback chain runs on error/429). Default: auto.",
+        default=ProviderName.GEMINI.value,
+        help="AI provider (Google AI Studio Gemini only; rotates GEMINI_API_KEY..3 automatically).",
     )
     parser.add_argument(
         "--mode",
@@ -53,13 +53,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tts-engine",
         choices=[e.value for e in TTSEngine],
-        default=TTSEngine.AUTO.value,
-        help="TTS engine: auto (Gemini Studio -> Edge fallback), gemini, or edge. Default: auto.",
+        default=TTSEngine.GEMINI.value,
+        help="TTS engine (Google AI Studio Gemini Native TTS only).",
     )
     parser.add_argument(
         "--voice",
         default=None,
-        help=f"Voice ID (Gemini: Charon/Orus/Puck/Kore/Aoede; Edge: ar-EG-*/ar-SA-*/ar-AE-*). Available: {', '.join(VOICE_PRESETS.keys())}.",
+        help=f"Google AI Studio voice ID. Available: {', '.join(VOICE_PRESETS.keys())}.",
     )
     parser.add_argument(
         "--rate",

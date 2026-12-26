@@ -101,14 +101,14 @@ class DubbingPipeline:
         router: LLMRouter | None = None,
         transcript_api_cls: Any = None,
         http_get_json: Callable[[str, float], dict[str, Any]] | None = None,
-        communicator_factory: Callable[..., Any] | None = None,
         gemini_tts_client: Any = None,
+        gemini_tts_clients: Any = None,
     ) -> None:
         self._router = router
         self._transcript_api_cls = transcript_api_cls
         self._http_get_json = http_get_json
-        self._communicator_factory = communicator_factory
         self._gemini_tts_client = gemini_tts_client
+        self._gemini_tts_clients = gemini_tts_clients
 
     def _get_router(self) -> LLMRouter:
         if self._router is None:
@@ -187,8 +187,8 @@ class DubbingPipeline:
             rate=request.rate,
             tts_engine=request.tts_engine,
             style=request.style,
-            communicator_factory=self._communicator_factory,
             gemini_client=self._gemini_tts_client,
+            gemini_clients=self._gemini_tts_clients,
         )
 
         _emit(

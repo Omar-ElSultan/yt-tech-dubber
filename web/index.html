@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Omar ElSultan dubber — Live Synced Player</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2.1.2" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.2.0" />
 </head>
 <body>
   <div class="studio-shell">
@@ -17,7 +17,7 @@
           <line x1="12" y1="19" x2="12" y2="22"/>
         </svg>
         <span class="brand-name"><bdi dir="ltr">Omar ElSultan dubber</bdi></span>
-        <span class="version-tag"><bdi dir="ltr">v2.1.2</bdi></span>
+        <span class="version-tag"><bdi dir="ltr">v2.2.0</bdi></span>
       </div>
 
       <nav class="tab-switcher" role="tablist" aria-label="أقسام التطبيق">
@@ -91,7 +91,7 @@
     <!-- Calm zero-key onboarding banner (shown only when zero AI keys are configured) -->
     <div id="setup-banner" class="setup-banner hidden" role="status">
       <div class="setup-banner-text">
-        <span>لم يتم إعداد أي مفتاح ذكاء اصطناعي بعد. أضف مفتاحاً مجانياً (مثل Gemini أو Groq) لتفعيل الترجمة والدبلجة.</span>
+        <span>أضف مفتاح <bdi dir="ltr">Google AI Studio (Gemini)</bdi> المجاني من الإعدادات لبدء الدبلجة.</span>
       </div>
       <div class="setup-banner-actions">
         <button id="setup-banner-btn" class="btn-outline" type="button">إضافة مفتاح API مجاني</button>
@@ -406,31 +406,9 @@
         </div>
 
         <div class="form-field">
-          <label class="form-label" for="tts-engine-select">محرك الصوت</label>
-          <select id="tts-engine-select">
-            <option value="auto" selected>تلقائي (Gemini ثم Edge)</option>
-            <option value="gemini">Gemini Native TTS</option>
-            <option value="edge">Microsoft Edge TTS</option>
-          </select>
-        </div>
-
-        <div class="form-field">
-          <label class="form-label" for="voice-select">الصوت</label>
+          <label class="form-label" for="voice-select">الصوت (<bdi dir="ltr">Google AI Studio</bdi>)</label>
           <select id="voice-select" dir="ltr">
             <option value="Charon">Gemini - Charon (ar-EG)</option>
-          </select>
-        </div>
-
-        <div class="form-field">
-          <label class="form-label" for="provider-select">مزود الترجمة</label>
-          <select id="provider-select">
-            <option value="auto" selected>تلقائي (Fallback Chain)</option>
-            <option value="gemini">Google Gemini</option>
-            <option value="groq">Groq</option>
-            <option value="nvidia">NVIDIA NIM</option>
-            <option value="openrouter">OpenRouter</option>
-            <option value="freeai">FreeAI</option>
-            <option value="custom">Custom OpenAI</option>
           </select>
         </div>
 
@@ -449,40 +427,44 @@
 
         <div class="drawer-section">
           <div class="section-head-row">
-            <h3>مفاتيح الذكاء الاصطناعي</h3>
+            <h3>مفاتيح <bdi dir="ltr">Google AI Studio API</bdi></h3>
             <span class="enc-badge" id="keys-enc-badge">مشفّر محلياً</span>
           </div>
           <div class="keys-form">
+            <p class="keys-hint">
+              احصل على مفتاح مجاني من <code dir="ltr">aistudio.google.com/apikey</code>. إضافة أكثر من مفتاح من مشاريع مختلفة تفعّل التبديل التلقائي وتضاعف حصة الصوت اليومية.
+            </p>
             <div class="key-field">
-              <label class="key-label" for="key-gemini">
-                <span><bdi dir="ltr">Gemini</bdi> (موصى به للصوت المصري)</span>
-                <span class="key-status" id="key-status-GEMINI_API_KEY">—</span>
-              </label>
+              <div class="key-label">
+                <label for="key-gemini">المفتاح الأساسي (مطلوب)</label>
+                <span class="key-status-wrap">
+                  <span class="key-status" id="key-status-GEMINI_API_KEY">—</span>
+                  <button type="button" class="key-clear-btn hidden" id="key-clear-GEMINI_API_KEY">مسح</button>
+                </span>
+              </div>
               <input id="key-gemini" class="key-input" type="password" dir="ltr" autocomplete="off" placeholder="GEMINI_API_KEY" />
             </div>
 
             <div class="key-field">
-              <label class="key-label" for="key-groq">
-                <span><bdi dir="ltr">Groq</bdi></span>
-                <span class="key-status" id="key-status-GROQ_API_KEY">—</span>
-              </label>
-              <input id="key-groq" class="key-input" type="password" dir="ltr" autocomplete="off" placeholder="GROQ_API_KEY" />
+              <div class="key-label">
+                <label for="key-gemini-2">مفتاح احتياطي 2 (اختياري — +20 طلب صوت/يوم)</label>
+                <span class="key-status-wrap">
+                  <span class="key-status" id="key-status-GEMINI_API_KEY_2">—</span>
+                  <button type="button" class="key-clear-btn hidden" id="key-clear-GEMINI_API_KEY_2">مسح</button>
+                </span>
+              </div>
+              <input id="key-gemini-2" class="key-input" type="password" dir="ltr" autocomplete="off" placeholder="GEMINI_API_KEY_2" />
             </div>
 
             <div class="key-field">
-              <label class="key-label" for="key-openrouter">
-                <span><bdi dir="ltr">OpenRouter</bdi></span>
-                <span class="key-status" id="key-status-OPENROUTER_API_KEY">—</span>
-              </label>
-              <input id="key-openrouter" class="key-input" type="password" dir="ltr" autocomplete="off" placeholder="OPENROUTER_API_KEY" />
-            </div>
-
-            <div class="key-field">
-              <label class="key-label" for="key-nvidia">
-                <span><bdi dir="ltr">NVIDIA NIM</bdi></span>
-                <span class="key-status" id="key-status-NVIDIA_API_KEY">—</span>
-              </label>
-              <input id="key-nvidia" class="key-input" type="password" dir="ltr" autocomplete="off" placeholder="NVIDIA_API_KEY" />
+              <div class="key-label">
+                <label for="key-gemini-3">مفتاح احتياطي 3 (اختياري — +20 طلب صوت/يوم)</label>
+                <span class="key-status-wrap">
+                  <span class="key-status" id="key-status-GEMINI_API_KEY_3">—</span>
+                  <button type="button" class="key-clear-btn hidden" id="key-clear-GEMINI_API_KEY_3">مسح</button>
+                </span>
+              </div>
+              <input id="key-gemini-3" class="key-input" type="password" dir="ltr" autocomplete="off" placeholder="GEMINI_API_KEY_3" />
             </div>
 
             <div class="keys-actions">
@@ -498,7 +480,7 @@
           <h3>الأدوات والبيئة المحلية</h3>
           <dl class="diag-list">
             <div class="diag-stack">
-              <dt>المزودات المفعّلة</dt>
+              <dt>مفاتيح <bdi dir="ltr">Google AI Studio</bdi></dt>
               <dd class="mono-val" dir="ltr" id="diag-providers">—</dd>
             </div>
             <div>
@@ -542,6 +524,6 @@
   </div>
 
   <script src="https://www.youtube.com/iframe_api"></script>
-  <script src="/static/app.js?v=2.1.2"></script>
+  <script src="/static/app.js?v=2.2.0"></script>
 </body>
 </html>

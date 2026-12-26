@@ -1,6 +1,6 @@
-; Inno Setup 6 script for Omar ElSultan dubber v2.1
+; Inno Setup 6 script for Omar ElSultan dubber v2.2
 #define MyAppName "Omar ElSultan dubber"
-#define MyAppVersion "2.1.2"
+#define MyAppVersion "2.2.0"
 #define MyAppPublisher "Omar ElSultan"
 #define MyAppExeName "Omar ElSultan dubber.exe"
 
@@ -16,7 +16,7 @@ AllowNoIcons=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\dist
-OutputBaseFilename=OmarElSultanDubber-v2.1-Setup
+OutputBaseFilename=OmarElSultanDubber-v2.2-Setup
 SetupIconFile=..\assets\app_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max

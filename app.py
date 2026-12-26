@@ -10,11 +10,7 @@ from typing import Any, Callable, Iterator
 import gradio as gr
 
 from src.llm_router import (
-    DEFAULT_FREEAI_MODEL,
     DEFAULT_GEMINI_MODEL,
-    DEFAULT_GROQ_MODEL,
-    DEFAULT_NVIDIA_MODEL,
-    DEFAULT_OPENROUTER_MODEL,
     RouterConfig,
 )
 from src.models import (
@@ -49,13 +45,7 @@ APP_CSS = """
 """
 
 _PROVIDER_CHOICES: list[tuple[str, str]] = [
-    ("Auto-Fallback (Recommended)", ProviderName.AUTO.value),
-    (f"Google Gemini ({DEFAULT_GEMINI_MODEL})", ProviderName.GEMINI.value),
-    (f"Groq ({DEFAULT_GROQ_MODEL})", ProviderName.GROQ.value),
-    (f"NVIDIA NIM ({DEFAULT_NVIDIA_MODEL})", ProviderName.NVIDIA.value),
-    (f"OpenRouter ({DEFAULT_OPENROUTER_MODEL})", ProviderName.OPENROUTER.value),
-    (f"FreeAI ({DEFAULT_FREEAI_MODEL})", ProviderName.FREEAI.value),
-    ("Custom OpenAI-Compatible Endpoint", ProviderName.CUSTOM.value),
+    (f"Google AI Studio ({DEFAULT_GEMINI_MODEL})", ProviderName.GEMINI.value),
 ]
 
 _MODE_CHOICES: list[tuple[str, str]] = [
@@ -69,22 +59,19 @@ _STYLE_CHOICES: list[tuple[str, str]] = [
 ]
 
 _TTS_ENGINE_CHOICES: list[tuple[str, str]] = [
-    ("Auto — Gemini Studio TTS (Egyptian/MSA) -> Edge Fallback", TTSEngine.AUTO.value),
-    ("Gemini Native TTS (Best Egyptian Arabic + English Terms)", TTSEngine.GEMINI.value),
-    ("Edge TTS (Free, No Key Required — Best with MSA)", TTSEngine.EDGE.value),
+    ("Google AI Studio Native TTS (Egyptian/MSA + English Terms)", TTSEngine.GEMINI.value),
 ]
 
 
 def _configured_providers_badge() -> str:
     cfg = RouterConfig.from_env()
-    configured = [p.value for p in cfg.configured_providers()]
-    if not configured:
+    count = cfg.configured_key_count()
+    if count <= 0:
         return (
-            "**Active AI Providers:** None detected in `.env`. "
-            "Copy `.env.example` to `.env` and add at least one free API key."
+            "**Google AI Studio API:** No key detected in `.env`. "
+            "Add `GEMINI_API_KEY` (and optional `GEMINI_API_KEY_2` / `GEMINI_API_KEY_3`) in Settings."
         )
-    formatted = " -> ".join(f"`{name}`" for name in configured)
-    return f"**Active Fallback Chain:** {formatted}"
+    return f"**Google AI Studio Active:** `{count}` rotated API key{'s' if count != 1 else ''}"
 
 
 def _format_step_status(stage: PipelineStage, message: str) -> str:
@@ -204,12 +191,12 @@ def build_app() -> gr.Blocks:
     """Construct the Gradio 6 application without starting a server."""
     with gr.Blocks(title="Omar ElSultan dubber — Arabic Tech YouTube Dubbing") as demo:
         gr.Markdown(
-            "# Omar ElSultan dubber v2.1\n"
-            "Convert English technical & AI YouTube videos into natural spoken Arabic podcast audio "
-            "while keeping every English technical term intact.\n\n"
-            "> **Desktop App:** Install `OmarElSultanDubber-v2.1-Setup.exe` or run `python desktop_app.py` "
+            "# Omar ElSultan dubber v2.2\n"
+            "Powered exclusively by **Google AI Studio API** (Gemini Text + Gemini Native TTS) "
+            "with multi-key rotation and natural spoken Arabic.\n\n"
+            "> **Desktop App:** Install `OmarElSultanDubber-v2.2-Setup.exe` or run `python desktop_app.py` "
             "for Live Synced Watching, multi-quality Download & Dub Merge (`MP4`/`MKV`/`WEBM`/`MP3`/`M4A`/`WAV`/`OPUS`), "
-            "Local Library, automatic tool installation, and Chrome Extension backend."
+            "6x quota-saving batches, Local Library, encrypted API keys, and diagnostic logs."
         )
         provider_badge = gr.Markdown(_configured_providers_badge())
 
@@ -223,7 +210,7 @@ def build_app() -> gr.Blocks:
                 provider_dropdown = gr.Dropdown(
                     label="AI Provider",
                     choices=_PROVIDER_CHOICES,
-                    value=ProviderName.AUTO.value,
+                    value=ProviderName.GEMINI.value,
                 )
                 mode_radio = gr.Radio(
                     label="Dubbing Mode",
@@ -238,7 +225,7 @@ def build_app() -> gr.Blocks:
                 tts_engine_dropdown = gr.Dropdown(
                     label="TTS Voice Engine",
                     choices=_TTS_ENGINE_CHOICES,
-                    value=TTSEngine.AUTO.value,
+                    value=TTSEngine.GEMINI.value,
                 )
                 voice_dropdown = gr.Dropdown(
                     label="Arabic Neural Voice",

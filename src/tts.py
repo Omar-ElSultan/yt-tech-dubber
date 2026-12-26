@@ -1,47 +1,43 @@
-"""Arabic speech synthesis via Gemini Native TTS (primary) and edge-tts (fallback)."""
+"""Arabic speech synthesis via Google AI Studio Gemini Native TTS with multi-key rotation."""
 
 from __future__ import annotations
 
-import asyncio
+import hashlib
 import os
 import random
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 import wave
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Sequence
 
 from src.diagnostics import log_event, log_issue
 from src.models import (
     ArabicStyle,
-    DEFAULT_EDGE_VOICE_ID,
     DEFAULT_GEMINI_VOICE_ID,
     DEFAULT_SPEECH_RATE,
     DEFAULT_VOICE_ID,
-    EDGE_VOICE_PRESETS,
     GEMINI_VOICE_PRESETS,
     MAX_SPEECH_RATE_PCT,
     MIN_SPEECH_RATE_PCT,
     TTSEngine,
     VOICE_PRESETS,
 )
-from src import paths as _paths
-from src.secrets_store import load_app_env
+from src.secrets_store import get_gemini_api_keys
 
 _WINDOWS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RATE_RE = re.compile(r"^([+-]?\d+)%?$")
 _TTS_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!؟?\n])\s+")
+_RETRY_DELAY_RE = re.compile(
+    r"(?:retryDelay['\":\s]+|retry in\s+)(\d+(?:\.\d+)?)s",
+    re.IGNORECASE,
+)
 
-DEFAULT_TTS_CHUNK_CHARS = 500
-DEFAULT_GEMINI_TTS_CHUNK_CHARS = 1800
-DEFAULT_TTS_CONCURRENCY = 1
-DEFAULT_TTS_CHUNK_TIMEOUT = 90.0
-DEFAULT_TTS_MAX_RETRIES = 4
-
+# Fits a full ~2-minute Arabic export batch into a single Gemini TTS request (~6x quota savings).
+DEFAULT_GEMINI_TTS_CHUNK_CHARS = 2800
 DEFAULT_GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
 GEMINI_TTS_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-2.5-flash-preview-tts",
@@ -49,165 +45,52 @@ GEMINI_TTS_FALLBACK_MODELS: tuple[str, ...] = (
 )
 GEMINI_PCM_SAMPLE_RATE = 24000
 
-# Strictly preserve speaker gender across fallback voices so a video never flips male <-> female.
-EDGE_VOICE_FALLBACKS: dict[str, tuple[str, ...]] = {
-    "ar-EG-ShakirNeural": (
-        "ar-EG-ShakirNeural",
-        "ar-AE-HamdanNeural",
-        "ar-SA-HamedNeural",
-    ),
-    "ar-AE-HamdanNeural": (
-        "ar-AE-HamdanNeural",
-        "ar-SA-HamedNeural",
-        "ar-EG-ShakirNeural",
-    ),
-    "ar-SA-HamedNeural": (
-        "ar-SA-HamedNeural",
-        "ar-AE-HamdanNeural",
-        "ar-EG-ShakirNeural",
-    ),
-    "ar-EG-SalmaNeural": (
-        "ar-EG-SalmaNeural",
-        "ar-SA-ZariyahNeural",
-    ),
-    "ar-SA-ZariyahNeural": (
-        "ar-SA-ZariyahNeural",
-        "ar-EG-SalmaNeural",
-    ),
-}
+_LEGACY_FEMALE_EDGE_VOICES = frozenset({"ar-EG-SalmaNeural", "ar-SA-ZariyahNeural"})
 
-_BASE_EDGE_PACE_GAP = 0.40
-_MAX_EDGE_PACE_GAP = 2.5
-_EDGE_PACE_LOCK = threading.Lock()
-_edge_next_allowed_ts = 0.0
-_edge_adaptive_gap = _BASE_EDGE_PACE_GAP
-
-_GEMINI_COOLDOWN_LOCK = threading.Lock()
-_gemini_tts_cooldown_until = 0.0
-
-_CONTROL_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff\x00-\x1f]")
-_FANCY_PUNCT_RE = re.compile(r"[—–“”‘’•·…]")
-_NON_SIMPLE_TTS_CHARS_RE = re.compile(r"[^\u0600-\u06ffA-Za-z0-9\s.,!?،؟:\-]")
-_RETRY_DELAY_RE = re.compile(
-    r"(?:retryDelay['\":\s]+|retry in\s+)(\d+(?:\.\d+)?)s",
-    re.IGNORECASE,
-)
+_GEMINI_QUOTA_LOCK = threading.Lock()
+# Maps (slot_cooldown_id, model_name) -> (expiry_monotonic, reason) where reason is "auth" or "daily_quota"
+_gemini_slot_cooldowns: dict[tuple[str, str], tuple[float, str]] = {}
+_GEMINI_CLIENT_CACHE: dict[str, Any] = {}
 
 
 def reset_tts_runtime_state() -> None:
-    """Reset adaptive Edge pacing and Gemini cooldown timers (e.g. after updating API keys)."""
-    global _edge_next_allowed_ts, _edge_adaptive_gap, _gemini_tts_cooldown_until
-    with _EDGE_PACE_LOCK:
-        _edge_next_allowed_ts = 0.0
-        _edge_adaptive_gap = _BASE_EDGE_PACE_GAP
-    with _GEMINI_COOLDOWN_LOCK:
-        _gemini_tts_cooldown_until = 0.0
+    """Clear per-key/model cooldown timers and cached Gemini SDK clients (e.g. after key updates)."""
+    with _GEMINI_QUOTA_LOCK:
+        _gemini_slot_cooldowns.clear()
+        _GEMINI_CLIENT_CACHE.clear()
 
 
-def _edge_voice_candidates(primary_voice: str) -> list[str]:
-    if primary_voice in EDGE_VOICE_FALLBACKS:
-        return list(EDGE_VOICE_FALLBACKS[primary_voice])
-    defaults = (
-        "ar-AE-HamdanNeural",
-        "ar-SA-HamedNeural",
-        "ar-EG-ShakirNeural",
-    )
-    return [primary_voice] + [v for v in defaults if v != primary_voice]
+def _key_fingerprint(api_key: str) -> str:
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
 
 
-def _wait_edge_pace() -> None:
-    global _edge_next_allowed_ts
-    with _EDGE_PACE_LOCK:
-        now = time.monotonic()
-        wait_for = max(0.0, _edge_next_allowed_ts - now)
-        _edge_next_allowed_ts = max(now, _edge_next_allowed_ts) + _edge_adaptive_gap
-    if wait_for > 0:
-        time.sleep(wait_for)
+def _get_or_create_client(api_key: str) -> tuple[str, Any]:
+    from google import genai
+
+    fp = f"key_{_key_fingerprint(api_key)}"
+    with _GEMINI_QUOTA_LOCK:
+        existing = _GEMINI_CLIENT_CACHE.get(fp)
+        if existing is not None:
+            return fp, existing
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+        _GEMINI_CLIENT_CACHE[fp] = client
+        return fp, client
 
 
-def _bump_edge_pace(hit_rate_limit: bool) -> None:
-    global _edge_next_allowed_ts, _edge_adaptive_gap
-    with _EDGE_PACE_LOCK:
-        if hit_rate_limit:
-            _edge_adaptive_gap = min(_MAX_EDGE_PACE_GAP, max(1.2, _edge_adaptive_gap * 1.5))
-            _edge_next_allowed_ts = max(_edge_next_allowed_ts, time.monotonic() + _edge_adaptive_gap)
-        else:
-            _edge_adaptive_gap = max(_BASE_EDGE_PACE_GAP, _edge_adaptive_gap * 0.85)
-
-
-def _simplify_tts_text(text: str) -> str:
-    raw = (text or "").strip()
-    if not raw:
+def _format_arabic_wait(seconds: float | None) -> str:
+    if seconds is None or seconds <= 0:
         return ""
-    cleaned = _CONTROL_BIDI_RE.sub("", raw)
-    cleaned = _FANCY_PUNCT_RE.sub(" ", cleaned)
-    cleaned = _NON_SIMPLE_TTS_CHARS_RE.sub(" ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned or raw
-
-
-def _is_edge_connection_or_rate_error(exc: Exception) -> bool:
-    haystack = f"{type(exc).__name__} {exc}".lower()
-    markers = (
-        "1006",
-        "connectionclosedbeforeaudio",
-        "noaudioreceived",
-        "incompleteaudio",
-        "websocket",
-        "rate limit",
-        "timed out",
-        "timeout",
-        "429",
-        "503",
-        "403",
-        "clienterror",
-        "closed the connection",
-    )
-    return any(m in haystack for m in markers)
-
-
-def _format_edge_failure_message(exc: Exception) -> str:
-    if _is_edge_connection_or_rate_error(exc):
-        return (
-            "تعذّر توليد الصوت عبر Microsoft Edge TTS بعد عدة محاولات وتبديل الأصوات "
-            "بسبب ضغط أو حظر مؤقت على الخدمة (close code 1006). "
-            "أضف مفتاح Google Gemini المجاني من الإعدادات لصوت مصري أثبت، "
-            "أو اضغط «إعادة المحاولة» بعد دقيقة — المقاطع المنجزة محفوظة ولن تُعاد من الصفر."
-        )
-    return str(exc).strip() or type(exc).__name__
-
-
-def _is_gemini_hard_quota_or_auth_error(exc: Exception) -> bool:
-    haystack = f"{type(exc).__name__} {exc}".lower()
-    markers = (
-        "api_key_invalid",
-        "permission_denied",
-        "unauthenticated",
-        "401",
-        "403",
-        "generaterequestsperday",
-        "per_day",
-        "per day",
-        "daily",
-    )
-    return any(m in haystack for m in markers)
-
-
-def _is_gemini_transient_error(exc: Exception) -> bool:
-    haystack = f"{type(exc).__name__} {exc}".lower()
-    markers = (
-        "429",
-        "resource_exhausted",
-        "503",
-        "unavailable",
-        "deadline_exceeded",
-        "500",
-        "internal",
-        "timeout",
-        "timed out",
-        "connection",
-    )
-    return any(m in haystack for m in markers)
+    total = int(round(seconds))
+    if total >= 3600:
+        hrs, rem = divmod(total, 3600)
+        mins = rem // 60
+        if mins > 0:
+            return f"{hrs} ساعة و{mins} دقيقة"
+        return f"{hrs} ساعة"
+    if total >= 60:
+        mins = max(1, total // 60)
+        return f"{mins} دقيقة"
+    return f"{max(1, total)} ثانية"
 
 
 def _parse_retry_delay_seconds(exc: Exception) -> float | None:
@@ -218,6 +101,78 @@ def _parse_retry_delay_seconds(exc: Exception) -> float | None:
         return float(match.group(1))
     except ValueError:
         return None
+
+
+def _is_gemini_auth_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    if code in (401, 403):
+        return True
+    haystack = f"{type(exc).__name__} {exc}".lower()
+    if any(m in haystack for m in ("api_key_invalid", "permission_denied", "unauthenticated")):
+        return True
+    return bool(re.search(r"(?<![a-z0-9])40[13](?![a-z0-9])", haystack))
+
+
+def _is_gemini_daily_quota_error(exc: Exception) -> bool:
+    haystack = f"{type(exc).__name__} {exc}".lower()
+    if any(
+        m in haystack
+        for m in ("generaterequestsperday", "per_day", "per day", "daily", "limit: 10")
+    ):
+        return True
+    delay = _parse_retry_delay_seconds(exc)
+    return delay is not None and delay > 120.0
+
+
+def _is_gemini_transient_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    if code in (429, 500, 503, 504):
+        return True
+    haystack = f"{type(exc).__name__} {exc}".lower()
+    if any(
+        m in haystack
+        for m in (
+            "resource_exhausted",
+            "unavailable",
+            "deadline_exceeded",
+            "internal",
+            "timeout",
+            "timed out",
+            "connection",
+        )
+    ):
+        return True
+    return bool(re.search(r"(?<![a-z0-9])(?:429|500|503|504)(?![a-z0-9])", haystack))
+
+
+def _format_gemini_tts_error(
+    exc: Exception | None,
+    *,
+    key_count: int,
+    min_wait_sec: float | None,
+    saw_daily_quota: bool,
+    saw_auth_error: bool,
+) -> str:
+    if saw_auth_error and not saw_daily_quota:
+        return (
+            "مفتاح Google AI Studio غير صالح أو منتهي الصلاحية أو غير مفعّل. "
+            "افتح الإعدادات -> مفاتيح Google AI Studio وتأكد من المفتاح من aistudio.google.com/apikey."
+        )
+    if saw_daily_quota:
+        wait_ar = _format_arabic_wait(min_wait_sec)
+        wait_clause = f" تتجدد الحصة بعد حوالي {wait_ar}." if wait_ar else ""
+        return (
+            f"انتهت الحصة اليومية المجانية لصوت Google AI Studio على {key_count} مفتاح/مفاتيح "
+            f"(10 طلبات يومياً لكل موديل صوت).{wait_clause} "
+            "افتح الإعدادات وأضف مفتاح احتياطي (المفتاح 2 أو 3 من مشروع آخر في Google AI Studio) "
+            "لمضاعفة الحصة والتبديل التلقائي، ثم اضغط «إعادة المحاولة»."
+        )
+    raw = str(exc).strip() if exc is not None else "خطأ غير معروف"
+    compact = raw.split("{", 1)[0].strip() or raw[:180]
+    return (
+        f"تعذّر توليد الصوت عبر Google AI Studio ({compact}). "
+        "انتظر لحظات واضغط «إعادة المحاولة»، أو أضف مفتاح Google AI Studio احتياطي في الإعدادات."
+    )
 
 
 def parse_speech_rate_pct(rate: int | str) -> int:
@@ -245,28 +200,20 @@ def parse_speech_rate_pct(rate: int | str) -> int:
 
 
 def format_speech_rate(rate: int | str) -> str:
-    """Validate and format speech rate for edge-tts v7 (`^[+-]\\d+%$`, -10%..+30%)."""
+    """Validate and format speech rate percentage string (`^[+-]\\d+%$`, -10%..+30%)."""
     pct = parse_speech_rate_pct(rate)
     return f"{pct:+d}%"
 
 
-_GEMINI_FEMALE_VOICES = frozenset({"Kore", "Aoede"})
-
-
-def resolve_voice(voice: str, *, engine: TTSEngine = TTSEngine.EDGE) -> str:
-    """Normalize a voice ID to match the active TTS engine and preserve speaker gender."""
+def resolve_voice(voice: str, *, engine: TTSEngine = TTSEngine.GEMINI) -> str:
+    """Normalize a voice ID to a supported Google AI Studio voice (preserving gender on legacy names)."""
+    _ = engine
     cleaned = (voice or "").strip()
-    if engine == TTSEngine.GEMINI:
-        if cleaned in GEMINI_VOICE_PRESETS:
-            return cleaned
-        if cleaned and not cleaned.startswith("ar-"):
-            return cleaned
-        return DEFAULT_GEMINI_VOICE_ID
-    if cleaned in EDGE_VOICE_PRESETS or cleaned.startswith("ar-"):
+    if cleaned in GEMINI_VOICE_PRESETS:
         return cleaned
-    if cleaned in _GEMINI_FEMALE_VOICES:
-        return "ar-EG-SalmaNeural"
-    return DEFAULT_EDGE_VOICE_ID
+    if cleaned in _LEGACY_FEMALE_EDGE_VOICES:
+        return "Kore"
+    return DEFAULT_GEMINI_VOICE_ID
 
 
 def slugify_filename(title: str, max_len: int = 72) -> str:
@@ -300,8 +247,8 @@ def build_output_paths(
     return out_dir / f"{base_name}.txt", out_dir / f"{base_name}.mp3"
 
 
-def split_tts_text(text: str, max_chars: int = DEFAULT_TTS_CHUNK_CHARS) -> list[str]:
-    """Split Arabic Dubbing Script into sentence-bounded pieces for TTS synthesis."""
+def split_tts_text(text: str, max_chars: int = DEFAULT_GEMINI_TTS_CHUNK_CHARS) -> list[str]:
+    """Split Arabic Dubbing Script into sentence-bounded pieces for Gemini TTS synthesis."""
     cleaned = (text or "").strip()
     if not cleaned:
         return []
@@ -341,11 +288,6 @@ def split_tts_text(text: str, max_chars: int = DEFAULT_TTS_CHUNK_CHARS) -> list[
     if current:
         chunks.append(current)
     return chunks
-
-
-# ---------------------------------------------------------------------------
-# Gemini Native TTS (Authentic Egyptian Arabic + native English code-switching)
-# ---------------------------------------------------------------------------
 
 
 def _build_gemini_tts_contents(piece: str, model: str, style: ArabicStyle) -> str:
@@ -409,6 +351,33 @@ def _encode_pcm_to_audio(
     return wav_path
 
 
+def _resolve_tts_slots(
+    *,
+    api_key: str | None,
+    api_keys: Sequence[str] | None,
+    client: Any,
+    clients: Sequence[Any] | None,
+) -> list[tuple[str, Any]]:
+    if clients:
+        return [(f"client_{i}", c) for i, c in enumerate(clients)]
+    if client is not None:
+        return [("client_0", client)]
+
+    if api_keys:
+        keys = [k.strip() for k in api_keys if k and k.strip()]
+    elif api_key and api_key.strip():
+        keys = [api_key.strip()]
+    else:
+        keys = get_gemini_api_keys(load_env=True)
+
+    if not keys:
+        raise RuntimeError(
+            "لا يوجد مفتاح Google AI Studio (GEMINI_API_KEY). "
+            "افتح الإعدادات وأضف مفتاحك المجاني من aistudio.google.com/apikey."
+        )
+    return [_get_or_create_client(k) for k in keys]
+
+
 def synthesize_speech_gemini(
     text: str,
     output_mp3: Path | str,
@@ -417,15 +386,16 @@ def synthesize_speech_gemini(
     rate: int | str = DEFAULT_SPEECH_RATE,
     style: ArabicStyle = ArabicStyle.EGYPTIAN,
     api_key: str | None = None,
+    api_keys: Sequence[str] | None = None,
     model: str | None = None,
     client: Any = None,
+    clients: Sequence[Any] | None = None,
     max_chunk_chars: int = DEFAULT_GEMINI_TTS_CHUNK_CHARS,
     max_retries: int = 3,
     retry_base_delay: float | None = None,
     result_meta: dict[str, str] | None = None,
 ) -> Path:
-    """Synthesize natural Egyptian/MSA Arabic + crisp English tech terms via Gemini Native TTS."""
-    from google import genai
+    """Synthesize Arabic + English tech terms via Google AI Studio TTS with multi-key rotation."""
     from google.genai import types
 
     cleaned_text = (text or "").strip()
@@ -437,16 +407,17 @@ def synthesize_speech_gemini(
     mp3_path = Path(output_mp3)
     mp3_path.parent.mkdir(parents=True, exist_ok=True)
 
+    is_injected_client = client is not None or bool(clients)
     effective_retry_delay = (
-        (2.0 if client is None else 0.0) if retry_base_delay is None else retry_base_delay
+        (0.0 if is_injected_client else 2.0) if retry_base_delay is None else retry_base_delay
     )
 
-    if client is None:
-        load_app_env(env_path=_paths.get_env_file_path(), override=False)
-        key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
-        if not key:
-            raise RuntimeError("GEMINI_API_KEY is not configured for Gemini Native TTS.")
-        client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
+    slot_entries = _resolve_tts_slots(
+        api_key=api_key,
+        api_keys=api_keys,
+        client=client,
+        clients=clients,
+    )
 
     primary_model = (model or os.environ.get("GEMINI_TTS_MODEL") or DEFAULT_GEMINI_TTS_MODEL).strip()
     model_chain = [primary_model] + [m for m in GEMINI_TTS_FALLBACK_MODELS if m != primary_model]
@@ -455,301 +426,152 @@ def synthesize_speech_gemini(
     pieces = split_tts_text(cleaned_text, max_chars=max_chunk_chars)
     pcm_buffer = bytearray()
     winning_model = primary_model
+    winning_slot = slot_entries[0][0]
 
     for piece in pieces:
         piece_pcm: bytes | None = None
         last_err: Exception | None = None
-        for candidate_model in model_chain:
-            contents = _build_gemini_tts_contents(piece, candidate_model, style)
-            for attempt in range(max(0, max_retries) + 1):
-                try:
-                    response = client.models.generate_content(
-                        model=candidate_model,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            response_modalities=["AUDIO"],
-                            speech_config=types.SpeechConfig(
-                                language_code=lang_code,
-                                voice_config=types.VoiceConfig(
-                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                        voice_name=chosen_voice
-                                    )
+        min_wait_sec: float | None = None
+        saw_daily_quota = False
+        saw_auth_error = False
+
+        total_combos = len(slot_entries) * len(model_chain)
+        attempted_combos = 0
+        for slot_id, slot_client in slot_entries:
+            cd_slot = f"{slot_id}#{id(slot_client)}" if is_injected_client else slot_id
+            key_auth_failed = False
+            for candidate_model in model_chain:
+                attempted_combos += 1
+                if key_auth_failed:
+                    break
+                now = time.monotonic()
+                with _GEMINI_QUOTA_LOCK:
+                    cd_entry = _gemini_slot_cooldowns.get((cd_slot, candidate_model))
+                if cd_entry is not None and cd_entry[0] > now:
+                    cd_until, cd_reason = cd_entry
+                    if cd_reason == "auth":
+                        saw_auth_error = True
+                    else:
+                        rem = cd_until - now
+                        min_wait_sec = rem if min_wait_sec is None else min(min_wait_sec, rem)
+                        saw_daily_quota = True
+                    continue
+
+                contents = _build_gemini_tts_contents(piece, candidate_model, style)
+                has_more_combos = attempted_combos < total_combos
+                for attempt in range(max(0, max_retries) + 1):
+                    try:
+                        response = slot_client.models.generate_content(
+                            model=candidate_model,
+                            contents=contents,
+                            config=types.GenerateContentConfig(
+                                response_modalities=["AUDIO"],
+                                speech_config=types.SpeechConfig(
+                                    language_code=lang_code,
+                                    voice_config=types.VoiceConfig(
+                                        prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                            voice_name=chosen_voice
+                                        )
+                                    ),
                                 ),
                             ),
-                        ),
-                    )
-                    candidates = getattr(response, "candidates", None) or []
-                    parts = getattr(candidates[0].content, "parts", None) if candidates else None
-                    inline = getattr(parts[0], "inline_data", None) if parts else None
-                    data = getattr(inline, "data", None)
-                    if not data:
-                        raise RuntimeError(f"Gemini TTS ({candidate_model}) returned empty audio data.")
-                    piece_pcm = data
-                    winning_model = candidate_model
-                    break
-                except Exception as exc:
-                    last_err = exc
-                    if _is_gemini_hard_quota_or_auth_error(exc):
-                        log_event(
-                            "tts_gemini",
-                            f"Gemini hard quota/auth error on {candidate_model}: {exc}",
-                            level="WARNING",
                         )
+                        candidates = getattr(response, "candidates", None) or []
+                        parts = getattr(candidates[0].content, "parts", None) if candidates else None
+                        inline = getattr(parts[0], "inline_data", None) if parts else None
+                        data = getattr(inline, "data", None)
+                        if not data:
+                            raise RuntimeError(f"Gemini TTS ({candidate_model}) returned empty audio data.")
+                        piece_pcm = data
+                        winning_model = candidate_model
+                        winning_slot = slot_id
                         break
-                    if _is_gemini_transient_error(exc) and attempt < max_retries:
-                        if effective_retry_delay > 0:
-                            parsed_delay = _parse_retry_delay_seconds(exc)
-                            delay = (
-                                parsed_delay
-                                if (parsed_delay is not None and parsed_delay <= 25.0)
-                                else effective_retry_delay * (attempt + 1) + random.uniform(0.1, 0.6)
+                    except Exception as exc:
+                        last_err = exc
+                        if _is_gemini_auth_error(exc):
+                            saw_auth_error = True
+                            key_auth_failed = True
+                            with _GEMINI_QUOTA_LOCK:
+                                for m in model_chain:
+                                    _gemini_slot_cooldowns[(cd_slot, m)] = (
+                                        time.monotonic() + 300.0,
+                                        "auth",
+                                    )
+                            log_event(
+                                "tts_gemini",
+                                f"Auth error on slot {slot_id}; skipping to next Google AI Studio key",
+                                level="WARNING",
                             )
-                            time.sleep(delay)
-                        continue
+                            break
+                        if _is_gemini_daily_quota_error(exc):
+                            saw_daily_quota = True
+                            parsed_daily = _parse_retry_delay_seconds(exc)
+                            wait_s = 3600.0 if parsed_daily is None else max(60.0, parsed_daily)
+                            clamped_wait = min(wait_s, 86400.0)
+                            with _GEMINI_QUOTA_LOCK:
+                                _gemini_slot_cooldowns[(cd_slot, candidate_model)] = (
+                                    time.monotonic() + clamped_wait,
+                                    "daily_quota",
+                                )
+                            min_wait_sec = (
+                                clamped_wait
+                                if min_wait_sec is None
+                                else min(min_wait_sec, clamped_wait)
+                            )
+                            log_event(
+                                "tts_gemini",
+                                f"Daily quota hit on {slot_id}/{candidate_model} (retry in {_format_arabic_wait(clamped_wait)}); rotating",
+                                level="WARNING",
+                            )
+                            break
+                        if _is_gemini_transient_error(exc):
+                            is_rpm = bool(
+                                "resource_exhausted" in str(exc).lower()
+                                or re.search(r"(?<![a-z0-9])429(?![a-z0-9])", str(exc).lower())
+                            )
+                            # On RPM 429, rotate straight to another healthy key/model before sleeping.
+                            if is_rpm and has_more_combos:
+                                break
+                            if attempt < max_retries:
+                                if effective_retry_delay > 0:
+                                    parsed_delay = _parse_retry_delay_seconds(exc)
+                                    delay = (
+                                        parsed_delay
+                                        if (parsed_delay is not None and parsed_delay <= 25.0)
+                                        else effective_retry_delay * (attempt + 1) + random.uniform(0.1, 0.6)
+                                    )
+                                    time.sleep(delay)
+                                continue
+                        break
+                if piece_pcm is not None:
                     break
             if piece_pcm is not None:
                 break
+
         if piece_pcm is None:
-            assert last_err is not None
-            err = RuntimeError(f"Gemini Native TTS failed: {last_err}")
-            log_issue("tts_gemini", str(err), exc=last_err, context={"voice": chosen_voice})
-            raise err from last_err
+            friendly = _format_gemini_tts_error(
+                last_err,
+                key_count=len(slot_entries),
+                min_wait_sec=min_wait_sec,
+                saw_daily_quota=saw_daily_quota,
+                saw_auth_error=saw_auth_error,
+            )
+            log_issue(
+                "tts_gemini",
+                friendly,
+                exc=last_err,
+                context={"voice": chosen_voice, "keys": len(slot_entries)},
+            )
+            raise RuntimeError(friendly) from last_err
         pcm_buffer.extend(piece_pcm)
 
     if result_meta is not None:
         result_meta["engine"] = TTSEngine.GEMINI.value
         result_meta["voice"] = chosen_voice
         result_meta["model"] = winning_model
+        result_meta["key_slot"] = winning_slot
 
     return _encode_pcm_to_audio(bytes(pcm_buffer), mp3_path, rate_pct=rate_pct)
-
-
-# ---------------------------------------------------------------------------
-# Microsoft Edge TTS (Free fallback, zero API keys required)
-# ---------------------------------------------------------------------------
-
-
-def _default_communicator_factory(text: str, voice: str, *, rate: str) -> Any:
-    import edge_tts
-
-    return edge_tts.Communicate(
-        text=text,
-        voice=voice,
-        rate=rate,
-        connect_timeout=15,
-        receive_timeout=45,
-        max_retries=1,
-        retry_delay=1.5,
-    )
-
-
-async def _synthesize_piece_bytes(
-    piece: str,
-    voice_candidates: list[str],
-    rate: str,
-    factory: Callable[..., Any],
-    semaphore: asyncio.Semaphore,
-    *,
-    is_real_edge: bool = False,
-    primary_retries: int = DEFAULT_TTS_MAX_RETRIES,
-    fallback_retries: int = 2,
-    retry_base_delay: float | None = None,
-) -> tuple[bytes, str]:
-    """Synthesize one edge-tts piece with pacing, retries, text cleanup, and voice failover."""
-    effective_delay = (
-        (1.2 if is_real_edge else 0.0) if retry_base_delay is None else retry_base_delay
-    )
-    last_exc: Exception | None = None
-    last_was_conn_or_no_audio = False
-    _retry_delays = (1.2, 2.4, 4.2)
-
-    for voice_idx, candidate_voice in enumerate(voice_candidates[:4]):
-        attempts = max(1, primary_retries if voice_idx == 0 else fallback_retries)
-        if voice_idx > 0:
-            log_event(
-                "tts_edge",
-                f"Switching Edge voice {voice_candidates[0]} -> {candidate_voice} after retries",
-                level="WARNING",
-            )
-        for attempt in range(attempts):
-            if is_real_edge:
-                await asyncio.to_thread(_wait_edge_pace)
-            piece_text = (
-                _simplify_tts_text(piece)
-                if (attempt >= 1 and last_was_conn_or_no_audio)
-                else piece
-            )
-            try:
-                async with semaphore:
-                    communicator = factory(piece_text, candidate_voice, rate=rate)
-                    if callable(getattr(communicator, "stream", None)):
-                        buf = bytearray()
-
-                        async def _collect() -> bytes:
-                            async for msg in communicator.stream():
-                                if msg.get("type") == "audio":
-                                    buf.extend(msg["data"])
-                            return bytes(buf)
-
-                        audio = await asyncio.wait_for(_collect(), timeout=DEFAULT_TTS_CHUNK_TIMEOUT)
-                        if audio:
-                            if is_real_edge:
-                                _bump_edge_pace(False)
-                            return audio, candidate_voice
-                        raise RuntimeError("edge-tts returned 0 audio bytes for segment.")
-
-                    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
-                        tmp_path = Path(tmp.name)
-                    try:
-                        if callable(getattr(communicator, "save_sync", None)):
-                            await asyncio.to_thread(communicator.save_sync, str(tmp_path))
-                        else:
-                            await asyncio.wait_for(
-                                communicator.save(str(tmp_path)),
-                                timeout=DEFAULT_TTS_CHUNK_TIMEOUT,
-                            )
-                        audio = tmp_path.read_bytes()
-                        if not audio:
-                            raise RuntimeError("edge-tts returned 0 audio bytes for segment.")
-                        if is_real_edge:
-                            _bump_edge_pace(False)
-                        return audio, candidate_voice
-                    finally:
-                        tmp_path.unlink(missing_ok=True)
-            except Exception as exc:
-                msg = str(exc).strip() or f"{type(exc).__name__} while synthesizing TTS audio"
-                last_exc = RuntimeError(msg) if not str(exc).strip() else exc
-                last_was_conn_or_no_audio = _is_edge_connection_or_rate_error(last_exc)
-                if is_real_edge and last_was_conn_or_no_audio:
-                    _bump_edge_pace(True)
-                if attempt + 1 < attempts and effective_delay > 0:
-                    base_wait = (
-                        _retry_delays[attempt]
-                        if (is_real_edge and attempt < len(_retry_delays))
-                        else effective_delay * (1.8 ** attempt)
-                    )
-                    await asyncio.sleep(base_wait + random.uniform(0.15, 0.55))
-
-    assert last_exc is not None
-    if _is_edge_connection_or_rate_error(last_exc):
-        friendly = _format_edge_failure_message(last_exc)
-        log_issue("tts_edge", friendly, exc=last_exc, context={"primary_voice": voice_candidates[0]})
-        raise RuntimeError(friendly) from last_exc
-    log_issue("tts_edge", str(last_exc), exc=last_exc, context={"primary_voice": voice_candidates[0]})
-    raise last_exc
-
-
-async def _synthesize_all_chunks(
-    pieces: list[str],
-    voice: str,
-    rate: str,
-    factory: Callable[..., Any],
-    max_concurrency: int,
-    *,
-    is_real_edge: bool = False,
-) -> tuple[bytes, str]:
-    semaphore = asyncio.Semaphore(max(1, max_concurrency))
-    candidates = _edge_voice_candidates(voice)
-    if max_concurrency <= 1:
-        active_voice = voice
-        audio_segments: list[bytes] = []
-        for idx, piece in enumerate(pieces):
-            if idx > 0:
-                await asyncio.sleep(0.25)
-            ordered = [active_voice] + [v for v in candidates if v != active_voice]
-            seg_audio, winning_voice = await _synthesize_piece_bytes(
-                piece,
-                ordered,
-                rate,
-                factory,
-                semaphore,
-                is_real_edge=is_real_edge,
-            )
-            active_voice = winning_voice
-            audio_segments.append(seg_audio)
-        return b"".join(audio_segments), active_voice
-
-    tasks = [
-        _synthesize_piece_bytes(
-            piece,
-            candidates,
-            rate,
-            factory,
-            semaphore,
-            is_real_edge=is_real_edge,
-        )
-        for piece in pieces
-    ]
-    results = await asyncio.gather(*tasks)
-    winning_voice = results[0][1] if results else voice
-    return b"".join(audio for audio, _voice in results), winning_voice
-
-
-def synthesize_speech_edge(
-    text: str,
-    output_mp3: Path | str,
-    *,
-    voice: str = DEFAULT_EDGE_VOICE_ID,
-    rate: int | str = DEFAULT_SPEECH_RATE,
-    communicator_factory: Callable[..., Any] | None = None,
-    max_chunk_chars: int = DEFAULT_TTS_CHUNK_CHARS,
-    max_concurrency: int = DEFAULT_TTS_CONCURRENCY,
-    result_meta: dict[str, str] | None = None,
-) -> Path:
-    """Synthesize plain-text Arabic Dubbing Script into an MP3 file using edge-tts."""
-    cleaned_text = (text or "").strip()
-    if not cleaned_text:
-        raise ValueError("Cannot synthesize speech from an empty script.")
-
-    formatted_rate = format_speech_rate(rate)
-    chosen_voice = resolve_voice(voice, engine=TTSEngine.EDGE)
-    mp3_path = Path(output_mp3)
-    mp3_path.parent.mkdir(parents=True, exist_ok=True)
-
-    is_real_edge = communicator_factory is None
-    factory = communicator_factory or _default_communicator_factory
-    pieces = split_tts_text(cleaned_text, max_chars=max_chunk_chars)
-
-    audio_bytes, winning_voice = asyncio.run(
-        _synthesize_all_chunks(
-            pieces,
-            chosen_voice,
-            formatted_rate,
-            factory,
-            max_concurrency,
-            is_real_edge=is_real_edge,
-        )
-    )
-    mp3_path.write_bytes(audio_bytes)
-    if result_meta is not None:
-        result_meta["engine"] = TTSEngine.EDGE.value
-        result_meta["voice"] = winning_voice
-    return mp3_path
-
-
-def _has_gemini_api_key() -> bool:
-    load_app_env(env_path=_paths.get_env_file_path(), override=False)
-    return bool((os.environ.get("GEMINI_API_KEY") or "").strip())
-
-
-def _should_use_gemini(
-    tts_engine: TTSEngine,
-    voice: str,
-    *,
-    gemini_client: Any = None,
-    communicator_factory: Callable[..., Any] | None = None,
-) -> bool:
-    if tts_engine == TTSEngine.GEMINI:
-        return True
-    if tts_engine == TTSEngine.EDGE:
-        return False
-    # AUTO mode: if caller injected an edge communicator_factory explicitly (e.g. unit tests),
-    # honor it unless a Gemini client was also injected.
-    if communicator_factory is not None and gemini_client is None:
-        return False
-    if voice in EDGE_VOICE_PRESETS or voice.startswith("ar-"):
-        return False
-    return gemini_client is not None or _has_gemini_api_key()
 
 
 def synthesize_speech(
@@ -758,87 +580,26 @@ def synthesize_speech(
     *,
     voice: str = DEFAULT_VOICE_ID,
     rate: int | str = DEFAULT_SPEECH_RATE,
-    tts_engine: TTSEngine = TTSEngine.AUTO,
+    tts_engine: TTSEngine = TTSEngine.GEMINI,
     style: ArabicStyle = ArabicStyle.EGYPTIAN,
-    communicator_factory: Callable[..., Any] | None = None,
     gemini_client: Any = None,
+    gemini_clients: Sequence[Any] | None = None,
     max_chunk_chars: int | None = None,
-    max_concurrency: int = DEFAULT_TTS_CONCURRENCY,
     preferred_model: str | None = None,
     result_meta: dict[str, str] | None = None,
 ) -> Path:
-    """Unified TTS entry point: Gemini Native TTS (studio Egyptian Arabic) with edge-tts fallback."""
-    global _gemini_tts_cooldown_until
-    if _should_use_gemini(
-        tts_engine,
-        voice,
-        gemini_client=gemini_client,
-        communicator_factory=communicator_factory,
-    ):
-        in_cooldown = False
-        if tts_engine == TTSEngine.AUTO and gemini_client is None:
-            with _GEMINI_COOLDOWN_LOCK:
-                in_cooldown = time.monotonic() < _gemini_tts_cooldown_until
-
-        if in_cooldown:
-            return synthesize_speech_edge(
-                text,
-                output_mp3,
-                voice=voice,
-                rate=rate,
-                communicator_factory=communicator_factory,
-                max_chunk_chars=max_chunk_chars or DEFAULT_TTS_CHUNK_CHARS,
-                max_concurrency=max_concurrency,
-                result_meta=result_meta,
-            )
-
-        try:
-            return synthesize_speech_gemini(
-                text,
-                output_mp3,
-                voice=voice,
-                rate=rate,
-                style=style,
-                model=preferred_model,
-                client=gemini_client,
-                max_chunk_chars=max_chunk_chars or DEFAULT_GEMINI_TTS_CHUNK_CHARS,
-                result_meta=result_meta,
-            )
-        except Exception as exc:
-            if tts_engine == TTSEngine.GEMINI:
-                raise
-            log_event(
-                "tts",
-                f"Gemini TTS failed in AUTO mode; falling back to Edge TTS: {exc}",
-                level="WARNING",
-            )
-            if gemini_client is None:
-                if _is_gemini_hard_quota_or_auth_error(exc):
-                    with _GEMINI_COOLDOWN_LOCK:
-                        _gemini_tts_cooldown_until = time.monotonic() + 180.0
-                elif _is_gemini_transient_error(exc):
-                    with _GEMINI_COOLDOWN_LOCK:
-                        _gemini_tts_cooldown_until = time.monotonic() + 60.0
-            # AUTO mode falls back gracefully to edge-tts
-            return synthesize_speech_edge(
-                text,
-                output_mp3,
-                voice=voice,
-                rate=rate,
-                communicator_factory=communicator_factory,
-                max_chunk_chars=max_chunk_chars or DEFAULT_TTS_CHUNK_CHARS,
-                max_concurrency=max_concurrency,
-                result_meta=result_meta,
-            )
-
-    return synthesize_speech_edge(
+    """Unified TTS entry point backed exclusively by Google AI Studio Gemini Native TTS."""
+    _ = tts_engine
+    return synthesize_speech_gemini(
         text,
         output_mp3,
         voice=voice,
         rate=rate,
-        communicator_factory=communicator_factory,
-        max_chunk_chars=max_chunk_chars or DEFAULT_TTS_CHUNK_CHARS,
-        max_concurrency=max_concurrency,
+        style=style,
+        model=preferred_model,
+        client=gemini_client,
+        clients=gemini_clients,
+        max_chunk_chars=max_chunk_chars or DEFAULT_GEMINI_TTS_CHUNK_CHARS,
         result_meta=result_meta,
     )
 
@@ -851,10 +612,10 @@ def save_dubbing_output(
     output_dir: Path | str = Path("outputs"),
     voice: str = DEFAULT_VOICE_ID,
     rate: int | str = DEFAULT_SPEECH_RATE,
-    tts_engine: TTSEngine = TTSEngine.AUTO,
+    tts_engine: TTSEngine = TTSEngine.GEMINI,
     style: ArabicStyle = ArabicStyle.EGYPTIAN,
-    communicator_factory: Callable[..., Any] | None = None,
     gemini_client: Any = None,
+    gemini_clients: Sequence[Any] | None = None,
 ) -> tuple[Path, Path]:
     """Validate inputs, persist the cleaned script (.txt), and synthesize audio (.mp3)."""
     cleaned_text = (script_text or "").strip()
@@ -871,20 +632,20 @@ def save_dubbing_output(
         rate=formatted_rate,
         tts_engine=tts_engine,
         style=style,
-        communicator_factory=communicator_factory,
         gemini_client=gemini_client,
+        gemini_clients=gemini_clients,
     )
     return txt_path, actual_audio_path
 
 
 def list_voice_choices() -> list[tuple[str, str]]:
-    """Return (label, voice_id) tuples for Gradio Dropdowns and CLI help."""
+    """Return (label, voice_id) tuples for Google AI Studio Studio voices."""
     return [(preset.label, preset.voice_id) for preset in VOICE_PRESETS.values()]
 
 
 def default_voice_for_env() -> str:
-    """Pick Gemini Charon when GEMINI_API_KEY is configured, otherwise Edge Arabic default."""
-    return DEFAULT_GEMINI_VOICE_ID if _has_gemini_api_key() else DEFAULT_EDGE_VOICE_ID
+    """Return default Google AI Studio voice (Charon)."""
+    return DEFAULT_GEMINI_VOICE_ID
 
 
 def probe_audio_duration(

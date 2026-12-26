@@ -6,7 +6,6 @@
     serverUrl: "http://127.0.0.1:8765",
     style: "egyptian",
     voice: "",
-    provider: "auto",
     rate: "+5%",
     duckVolume: 12,
     dubVolume: 100,
@@ -578,7 +577,8 @@
       path: "/api/sessions",
       body: {
         url: `https://www.youtube.com/watch?v=${vid}`,
-        provider: state.settings.provider,
+        provider: "gemini",
+        tts_engine: "gemini",
         style: state.settings.style,
         voice: state.settings.voice,
         rate: state.settings.rate,

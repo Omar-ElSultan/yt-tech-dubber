@@ -20,7 +20,17 @@ RELEASE_ZIP_PATH = DIST_ROOT / f"{APP_NAME}-v{APP_VERSION}-win64.zip"
 ICON_PATH = REPO_ROOT / "assets" / "app_icon.ico"
 
 MIN_REAL_FFMPEG_BYTES = 5 * 1024 * 1024  # Avoid copying 392 KB Chocolatey shims
-FORBIDDEN_SECRET_PREFIXES = ("AQ.Ab8", "AIza", "gsk_", "sk-proj-", "sk-or-v1-", "nvapi-", "fai_")
+FORBIDDEN_SECRET_PREFIXES = (
+    "AQ.Ab8",
+    "AIza",
+    "gsk_",
+    "sk-proj-",
+    "sk-or-v1-",
+    "nvapi-",
+    "fai_",
+    "enc:dpapi:",
+    "enc:fernet:",
+)
 
 EXCLUDED_MODULES = (
     "gradio",
@@ -33,6 +43,8 @@ EXCLUDED_MODULES = (
     "scipy",
     "huggingface_hub",
     "IPython",
+    "edge_tts",
+    "openai",
 )
 
 HIDDEN_IMPORTS = (
@@ -44,6 +56,10 @@ HIDDEN_IMPORTS = (
     "email.mime.text",
     "email.mime.multipart",
     "webview.platforms.edgechromium",
+    "cryptography.fernet",
+    "src.secrets_store",
+    "src.diagnostics",
+    "ctypes.wintypes",
 )
 
 README_AR = """yt-tech-dubber v2.0 — دليل التشغيل السريع
@@ -55,11 +71,11 @@ README_AR = """yt-tech-dubber v2.0 — دليل التشغيل السريع
    yt-tech-dubber.exe
    (لا تحتاج تثبيت Python أو FFmpeg أو yt-dlp — كل الأدوات مدمجة بالكامل داخل المجلد.)
 
-3. إعداد مفتاح AI مجاني (مرة واحدة فقط):
-   - من داخل التطبيق، اضغط أيقونة الإعدادات (أعلى اليسار) -> قسم "مفاتيح الذكاء الاصطناعي".
-   - أضف مفتاح Google Gemini المجاني من Google AI Studio (موصى به للصوت المصري الطبيعي)،
-     أو مفتاح Groq / OpenRouter / NVIDIA NIM.
-   - اضغط "حفظ المفاتيح". تُحفظ مفاتيحك محلياً في ملف .env بجانب التطبيق ولا تُرسل لأي طرف آخر.
+3. إعداد مفتاح Google AI Studio (مرة واحدة فقط):
+   - من داخل التطبيق، اضغط أيقونة الإعدادات (أعلى اليسار) -> قسم "مفاتيح Google AI Studio".
+   - أضف مفتاح GEMINI_API_KEY المجاني من aistudio.google.com/apikey (يمكنك إضافة حتى 3 مفاتيح:
+     GEMINI_API_KEY و GEMINI_API_KEY_2 و GEMINI_API_KEY_3 لمضاعفة الحصة اليومية والتبديل التلقائي).
+   - اضغط "حفظ المفاتيح". تُحفظ مفاتيحك مشفّرة محلياً في ملف .env بجانب التطبيق ولا تُرسل لأي طرف آخر.
 
 4. المزايا:
    - المشاهدة المباشرة: الصق رابط YouTube واضغط "تشغيل مباشر".
@@ -201,8 +217,8 @@ def audit_no_secrets(folder: Path) -> None:
     for path in folder.rglob("*"):
         if not path.is_file():
             continue
-        if path.name.lower() == ".env":
-            raise RuntimeError(f"SECRET LEAK BLOCKED: found .env in release at {path}")
+        if path.name.lower() in {".env", ".secrets_key"}:
+            raise RuntimeError(f"SECRET LEAK BLOCKED: found secret file in release at {path}")
         if path.suffix.lower() in text_exts or path.name == ".env.example":
             try:
                 content = path.read_text(encoding="utf-8", errors="ignore")
