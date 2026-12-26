@@ -115,3 +115,17 @@ def test_sanitizer_preserves_dunders_inline_triple_backticks_and_strips_tables_i
     assert "---" not in cleaned
     assert " -- " not in cleaned
     assert "Docker، Runtime" in cleaned
+
+
+def test_sanitizer_strips_reasoning_think_blocks() -> None:
+    raw = "<think>Let me translate carefully...</think>\nأهلاً بكم، النهارده هنتكلم عن MCP و RAG."
+    assert sanitize_for_tts(raw) == "أهلاً بكم، النهارده هنتكلم عن MCP و RAG."
+
+
+def test_sanitizer_strips_stray_cjk_and_cyrillic_hallucinations() -> None:
+    raw = "بنستخدم slash swarm 所以 عشان نعمل workflow و медиа سريع."
+    cleaned = sanitize_for_tts(raw)
+    assert "所以" not in cleaned
+    assert "медиа" not in cleaned
+    assert "slash swarm" in cleaned
+    assert "workflow" in cleaned

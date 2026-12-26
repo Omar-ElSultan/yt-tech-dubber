@@ -134,3 +134,27 @@ def test_save_dubbing_output_leaves_no_orphan_txt_when_rate_invalid(tmp_path: Pa
 def test_synthesize_speech_rejects_empty_text(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         synthesize_speech("   ", tmp_path / "empty.mp3")
+
+
+def test_synthesize_speech_chunks_long_scripts_and_preserves_order(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    class ChunkedStreamCommunicate:
+        def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
+            self._text = text
+            seen.append(text)
+
+        async def stream(self):
+            yield {"type": "audio", "data": f"[{self._text}]".encode("utf-8")}
+
+    long_script = "الجملة الأولى عن MCP. الجملة الثانية عن AI Agents. الجملة الثالثة عن Docker."
+    out = synthesize_speech(
+        long_script,
+        tmp_path / "long.mp3",
+        communicator_factory=ChunkedStreamCommunicate,
+        max_chunk_chars=30,
+        max_concurrency=3,
+    )
+
+    assert len(seen) >= 3
+    assert out.read_bytes() == "".join(f"[{p}]" for p in seen).encode("utf-8")

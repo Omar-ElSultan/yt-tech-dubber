@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import re
 
+# Strip any reasoning model <think>...</think> blocks before TTS
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
 # Line-anchored code fences only (so inline ```MCP``` keeps MCP intact)
 _FENCED_BLOCK_LINE_RE = re.compile(r"^\s*```[A-Za-z0-9_+-]*\s*$", re.MULTILINE)
 _INLINE_TRIPLE_BACKTICK_RE = re.compile(r"```([^`\n]+)```")
@@ -27,6 +30,8 @@ _ITALIC_UNDERSCORE_RE = re.compile(r"(?<!\w)_([^_\s\n](?:[^\n]*?[^_\s\n])?)_(?!\
 
 _HYPHEN_SEPARATOR_RE = re.compile(r"\s+-{1,2}\s+")
 _FORBIDDEN_CHARS_RE = re.compile(r"[*#`~>]")
+# Strip stray CJK/Japanese/Cyrillic hallucinations from multilingual free LLMs
+_FOREIGN_SCRIPT_RE = re.compile(r"[\u0400-\u04ff\u3040-\u30ff\u4e00-\u9fff]+")
 
 
 def _clean_table_row(line: str) -> str:
@@ -44,6 +49,7 @@ def sanitize_for_tts(text: str) -> str:
         return ""
 
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _THINK_BLOCK_RE.sub("", cleaned)
 
     # 1. Strip line-anchored fenced code delimiters and horizontal rules / table separators
     cleaned = _FENCED_BLOCK_LINE_RE.sub("", cleaned)
@@ -70,8 +76,9 @@ def sanitize_for_tts(text: str) -> str:
     # 6. Convert spaced hyphen / double-hyphen separators into natural Arabic comma pauses
     cleaned = _HYPHEN_SEPARATOR_RE.sub("، ", cleaned)
 
-    # 7. Strip any residual forbidden Markdown symbols and brackets
+    # 7. Strip any residual forbidden Markdown symbols, brackets, and stray CJK/Cyrillic leaks
     cleaned = _FORBIDDEN_CHARS_RE.sub("", cleaned)
+    cleaned = _FOREIGN_SCRIPT_RE.sub(" ", cleaned)
     cleaned = cleaned.replace("[", "").replace("]", "")
 
     # 8. Convert remaining pipe-delimited Markdown table rows and normalize whitespace

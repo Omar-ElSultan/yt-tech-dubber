@@ -9,7 +9,14 @@ from typing import Any, Callable, Iterator
 
 import gradio as gr
 
-from src.llm_router import DEFAULT_GEMINI_MODEL, DEFAULT_GROQ_MODEL, RouterConfig
+from src.llm_router import (
+    DEFAULT_FREEAI_MODEL,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_GROQ_MODEL,
+    DEFAULT_NVIDIA_MODEL,
+    DEFAULT_OPENROUTER_MODEL,
+    RouterConfig,
+)
 from src.models import (
     ArabicStyle,
     DEFAULT_SPEECH_RATE_PCT,
@@ -45,7 +52,9 @@ _PROVIDER_CHOICES: list[tuple[str, str]] = [
     ("Auto-Fallback (Recommended)", ProviderName.AUTO.value),
     (f"Google Gemini ({DEFAULT_GEMINI_MODEL})", ProviderName.GEMINI.value),
     (f"Groq ({DEFAULT_GROQ_MODEL})", ProviderName.GROQ.value),
-    ("OpenRouter (Free Model)", ProviderName.OPENROUTER.value),
+    (f"NVIDIA NIM ({DEFAULT_NVIDIA_MODEL})", ProviderName.NVIDIA.value),
+    (f"OpenRouter ({DEFAULT_OPENROUTER_MODEL})", ProviderName.OPENROUTER.value),
+    (f"FreeAI ({DEFAULT_FREEAI_MODEL})", ProviderName.FREEAI.value),
     ("Custom OpenAI-Compatible Endpoint", ProviderName.CUSTOM.value),
 ]
 

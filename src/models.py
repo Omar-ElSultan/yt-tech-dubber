@@ -33,7 +33,9 @@ class ProviderName(str, Enum):
     AUTO = "auto"
     GEMINI = "gemini"
     GROQ = "groq"
+    NVIDIA = "nvidia"
     OPENROUTER = "openrouter"
+    FREEAI = "freeai"
     CUSTOM = "custom"
 
 

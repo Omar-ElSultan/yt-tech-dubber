@@ -93,7 +93,7 @@ def parse_request(argv: Sequence[str] | None = None) -> DubbingRequest:
 
 def _print_progress(update: ProgressUpdate) -> None:
     pct = int(update.progress * 100)
-    print(f"[{pct:3d}% | {update.stage.value.upper()}] {update.message}")
+    print(f"[{pct:3d}% | {update.stage.value.upper()}] {update.message}", flush=True)
 
 
 def main(argv: Sequence[str] | None = None, *, pipeline: DubbingPipeline | None = None) -> int:

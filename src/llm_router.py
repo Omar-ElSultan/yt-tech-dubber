@@ -13,16 +13,22 @@ from src.models import ProviderFailure, ProviderName, TranslationResult
 PROVIDER_PRIORITY: tuple[ProviderName, ...] = (
     ProviderName.GEMINI,
     ProviderName.GROQ,
+    ProviderName.NVIDIA,
     ProviderName.OPENROUTER,
+    ProviderName.FREEAI,
     ProviderName.CUSTOM,
 )
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
-DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
+DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3.5-lightning:free"
+DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+DEFAULT_FREEAI_MODEL = "cheaperinference/nemotron-3.5-lightning-free"
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+FREEAI_BASE_URL = "https://www.freeai.com/api/v1"
 LOCAL_ENDPOINT_FALLBACK_KEY = "local-no-key"
 
 
@@ -42,7 +48,8 @@ class AllProvidersFailedError(RuntimeError):
         if no_configured_providers or not failures:
             msg = (
                 "No AI providers are configured. Copy .env.example to .env and add at least one "
-                "API key (GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, or CUSTOM_OPENAI_BASE_URL + CUSTOM_OPENAI_MODEL)."
+                "API key (GEMINI_API_KEY, GROQ_API_KEY, NVIDIA_API_KEY, OPENROUTER_API_KEY, "
+                "FREEAI_API_KEY, or CUSTOM_OPENAI_BASE_URL + CUSTOM_OPENAI_MODEL)."
             )
         else:
             details = "; ".join(
@@ -71,10 +78,16 @@ class RouterConfig:
     gemini_model: str = DEFAULT_GEMINI_MODEL
     groq_api_key: str = ""
     groq_model: str = DEFAULT_GROQ_MODEL
+    nvidia_api_key: str = ""
+    nvidia_model: str = DEFAULT_NVIDIA_MODEL
+    nvidia_base_url: str = NVIDIA_BASE_URL
     openrouter_api_key: str = ""
     openrouter_model: str = DEFAULT_OPENROUTER_MODEL
     openrouter_site_url: str = "http://localhost:7860"
     openrouter_app_name: str = "yt-tech-dubber"
+    freeai_api_key: str = ""
+    freeai_model: str = DEFAULT_FREEAI_MODEL
+    freeai_base_url: str = FREEAI_BASE_URL
     custom_base_url: str = ""
     custom_api_key: str = ""
     custom_model: str = ""
@@ -98,10 +111,16 @@ class RouterConfig:
             gemini_model=_get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
             groq_api_key=_get("GROQ_API_KEY"),
             groq_model=_get("GROQ_MODEL", DEFAULT_GROQ_MODEL),
+            nvidia_api_key=_get("NVIDIA_API_KEY"),
+            nvidia_model=_get("NVIDIA_MODEL", DEFAULT_NVIDIA_MODEL),
+            nvidia_base_url=_get("NVIDIA_BASE_URL", NVIDIA_BASE_URL),
             openrouter_api_key=_get("OPENROUTER_API_KEY"),
             openrouter_model=_get("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL),
             openrouter_site_url=_get("OPENROUTER_SITE_URL", "http://localhost:7860"),
             openrouter_app_name=_get("OPENROUTER_APP_NAME", "yt-tech-dubber"),
+            freeai_api_key=_get("FREEAI_API_KEY"),
+            freeai_model=_get("FREEAI_MODEL", DEFAULT_FREEAI_MODEL),
+            freeai_base_url=_get("FREEAI_BASE_URL", FREEAI_BASE_URL),
             custom_base_url=_get("CUSTOM_OPENAI_BASE_URL"),
             custom_api_key=_get("CUSTOM_OPENAI_API_KEY"),
             custom_model=_get("CUSTOM_OPENAI_MODEL"),
@@ -122,6 +141,14 @@ class RouterConfig:
                 base_url=GROQ_BASE_URL,
                 model=self.groq_model,
             )
+        if self.nvidia_api_key:
+            providers[ProviderName.NVIDIA.value] = OpenAICompatibleProvider(
+                name=ProviderName.NVIDIA.value,
+                api_key=self.nvidia_api_key,
+                base_url=self.nvidia_base_url,
+                model=self.nvidia_model,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+            )
         if self.openrouter_api_key:
             headers = {
                 "HTTP-Referer": self.openrouter_site_url,
@@ -133,6 +160,14 @@ class RouterConfig:
                 base_url=OPENROUTER_BASE_URL,
                 model=self.openrouter_model,
                 default_headers=headers,
+                extra_body={"reasoning": {"effort": "none"}},
+            )
+        if self.freeai_api_key:
+            providers[ProviderName.FREEAI.value] = OpenAICompatibleProvider(
+                name=ProviderName.FREEAI.value,
+                api_key=self.freeai_api_key,
+                base_url=self.freeai_base_url,
+                model=self.freeai_model,
             )
         if self.custom_base_url and self.custom_model:
             providers[ProviderName.CUSTOM.value] = OpenAICompatibleProvider(
@@ -144,7 +179,8 @@ class RouterConfig:
         return providers
 
     def configured_providers(self) -> list[ProviderName]:
-        return [ProviderName(name) for name in self.build_providers()]
+        built = self.build_providers()
+        return [p for p in PROVIDER_PRIORITY if p.value in built]
 
 
 class GeminiProvider:
@@ -212,7 +248,8 @@ class OpenAICompatibleProvider:
         base_url: str,
         model: str,
         default_headers: dict[str, str] | None = None,
-        timeout: float = 90.0,
+        extra_body: dict[str, object] | None = None,
+        timeout: float = 45.0,
         client: object | None = None,
     ) -> None:
         self.name = name
@@ -220,6 +257,7 @@ class OpenAICompatibleProvider:
         self._api_key = api_key
         self._base_url = base_url
         self._default_headers = default_headers or {}
+        self._extra_body = extra_body
         self._timeout = timeout
         self._client = client
 
@@ -240,15 +278,30 @@ class OpenAICompatibleProvider:
         from openai import APIStatusError, RateLimitError
 
         client = self._get_client()
+        request_kwargs: dict[str, object] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.4,
+        }
+        if self._extra_body:
+            request_kwargs["extra_body"] = self._extra_body
         try:
-            response = client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0.4,
-            )
+            # Guard against keepalive whitespace streams that defeat per-read socket timeouts.
+            from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+
+            pool = ThreadPoolExecutor(max_workers=1)
+            try:
+                future = pool.submit(client.chat.completions.create, **request_kwargs)
+                response = future.result(timeout=self._timeout + 10.0)
+            except FutureTimeoutError as exc:
+                raise ProviderError(
+                    f"{self.name} exceeded wall-clock timeout ({self._timeout + 10.0:.0f}s)."
+                ) from exc
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
         except RateLimitError as exc:
             raise ProviderRateLimitError(f"{self.name} rate limit (429): {exc}") from exc
         except APIStatusError as exc:

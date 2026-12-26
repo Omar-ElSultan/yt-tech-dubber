@@ -21,11 +21,13 @@ from src.models import ProviderName
 from tests.conftest import FakeProvider
 
 
-def test_router_config_from_env_reads_all_four_providers_including_keyless_local_custom() -> None:
+def test_router_config_from_env_reads_all_providers_including_nvidia_freeai_and_keyless_custom() -> None:
     env = {
         "GEMINI_API_KEY": "gem-key",
         "GROQ_API_KEY": "groq-key",
+        "NVIDIA_API_KEY": "nv-key",
         "OPENROUTER_API_KEY": "or-key",
+        "FREEAI_API_KEY": "fai-key",
         "CUSTOM_OPENAI_BASE_URL": "http://localhost:11434/v1",
         "CUSTOM_OPENAI_MODEL": "qwen2.5:14b",
     }
@@ -34,17 +36,24 @@ def test_router_config_from_env_reads_all_four_providers_including_keyless_local
     assert cfg.configured_providers() == [
         ProviderName.GEMINI,
         ProviderName.GROQ,
+        ProviderName.NVIDIA,
         ProviderName.OPENROUTER,
+        ProviderName.FREEAI,
         ProviderName.CUSTOM,
     ]
     assert cfg.gemini_model == "gemini-2.5-flash"
     assert cfg.groq_model == "llama-3.3-70b-versatile"
+    assert cfg.nvidia_model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    assert cfg.openrouter_model == "nvidia/nemotron-3.5-lightning:free"
+    assert cfg.freeai_model == "cheaperinference/nemotron-3.5-lightning-free"
     assert cfg.custom_model == "qwen2.5:14b"
 
     providers = build_providers_from_config(cfg)
     assert isinstance(providers["gemini"], GeminiProvider)
     assert isinstance(providers["groq"], OpenAICompatibleProvider)
+    assert isinstance(providers["nvidia"], OpenAICompatibleProvider)
     assert isinstance(providers["openrouter"], OpenAICompatibleProvider)
+    assert isinstance(providers["freeai"], OpenAICompatibleProvider)
     assert isinstance(providers["custom"], OpenAICompatibleProvider)
     assert providers["openrouter"]._default_headers["X-Title"] == "yt-tech-dubber"
     assert providers["custom"]._api_key == "local-no-key"
