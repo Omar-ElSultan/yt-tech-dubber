@@ -9,6 +9,7 @@ from typing import Iterable, Mapping, Protocol
 from dotenv import load_dotenv
 
 from src.models import ProviderFailure, ProviderName, TranslationResult
+from src.paths import get_env_file_path
 
 PROVIDER_PRIORITY: tuple[ProviderName, ...] = (
     ProviderName.GEMINI,
@@ -100,7 +101,11 @@ class RouterConfig:
         load_dotenv_file: bool = True,
     ) -> RouterConfig:
         if load_dotenv_file and env is None:
-            load_dotenv(override=False)
+            env_path = get_env_file_path()
+            if env_path.exists():
+                load_dotenv(dotenv_path=env_path, override=False)
+            else:
+                load_dotenv(override=False)
         source = env if env is not None else os.environ
 
         def _get(key: str, default: str = "") -> str:

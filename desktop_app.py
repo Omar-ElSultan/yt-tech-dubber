@@ -3,17 +3,43 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.request
 import webbrowser
 from pathlib import Path
+
+from src.paths import configure_bundled_binaries, get_log_file_path, is_frozen
+
+configure_bundled_binaries()
+
+
+def _ensure_stdio_streams() -> None:
+    """Redirect None stdout/stderr in PyInstaller --noconsole windowed builds to a UTF-8 log."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        log_path = get_log_file_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(log_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+        if sys.stdout is None:
+            sys.stdout = fh
+        if sys.stderr is None:
+            sys.stderr = fh
+    except Exception:
+        pass
+
+
+_ensure_stdio_streams()
 
 import uvicorn
 
@@ -27,6 +53,16 @@ MIN_HEIGHT = 680
 BG_COLOR = "#111110"
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _show_error_dialog(message: str) -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(0, message, WINDOW_TITLE, 0x10)
+            return
+        except Exception:
+            pass
+    print(f"[ERROR] {message}", file=sys.stderr)
 
 
 def _normalize_client_host(host: str) -> str:
@@ -91,8 +127,6 @@ def _launch_app_mode_browser(url: str) -> bool:
     browser = _find_chromium_app_browser()
     if not browser:
         return False
-    # Dedicated user-data-dir ensures Chromium spawns an independent window process
-    # so proc.wait() does not return early when another browser window is already open.
     profile_dir = Path(tempfile.gettempdir()) / "yt-tech-dubber-app"
     profile_dir.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
@@ -124,7 +158,39 @@ def _launch_pywebview(url: str) -> None:
     webview.start(private_mode=False)
 
 
-def main(argv: list[str] | None = None) -> None:
+def _run_smoke_test(url: str) -> int:
+    """Verify frozen/dev runtime serves UI, health, bundled ffmpeg/yt-dlp, keys, and WebView2."""
+    with _NO_PROXY_OPENER.open(f"{url}/api/health", timeout=5.0) as resp:
+        assert resp.status == 200, f"/api/health HTTP {resp.status}"
+        health = json.loads(resp.read().decode("utf-8"))
+    assert health.get("status") == "ok", f"Bad health status: {health}"
+    assert health.get("version") == APP_VERSION, f"Unexpected version: {health}"
+    assert health.get("ffmpeg_available") is True, "Bundled ffmpeg not detected on PATH"
+    assert health.get("ytdlp_available") is True, "Bundled yt-dlp not importable"
+
+    with _NO_PROXY_OPENER.open(f"{url}/", timeout=5.0) as resp:
+        assert resp.status == 200, f"/ HTTP {resp.status}"
+        html = resp.read().decode("utf-8", errors="replace")
+    assert "yt-tech-dubber" in html, "Studio HTML missing brand marker"
+
+    with _NO_PROXY_OPENER.open(f"{url}/api/system/keys", timeout=5.0) as resp:
+        assert resp.status == 200, f"/api/system/keys HTTP {resp.status}"
+        keys_payload = json.loads(resp.read().decode("utf-8"))
+    assert "keys" in keys_payload, "Missing keys map in /api/system/keys"
+
+    import webview  # noqa: F401
+    from webview.platforms import edgechromium
+
+    print(
+        f"SMOKE_TEST_PASSED version={health['version']} "
+        f"ffmpeg={health['ffmpeg_available']} ytdlp={health['ytdlp_available']} "
+        f"renderer={edgechromium.renderer} providers={health['configured_providers']}",
+        flush=True,
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="desktop_app.py",
         description="Launch the yt-tech-dubber v2 native desktop studio window.",
@@ -148,33 +214,48 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Force Edge/Chrome chromeless --app window instead of pywebview.",
     )
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="Start backend, verify health/UI/binaries/WebView2, print SMOKE_TEST_PASSED, and exit.",
+    )
     args = parser.parse_args(argv)
 
     bind_host = args.host
     client_host = _normalize_client_host(bind_host)
-    port = args.port
+    port = _pick_free_port(bind_host) if args.smoke_test else args.port
     server: uvicorn.Server | None = None
     server_thread: threading.Thread | None = None
 
-    if _probe_existing_dubber(client_host, port):
-        print(f"[yt-tech-dubber] Attached to running server at http://{client_host}:{port}")
-    else:
-        if _is_port_open(client_host, port):
-            fallback_port = _pick_free_port(bind_host)
-            print(
-                f"[yt-tech-dubber] Port {port} is busy; using http://{client_host}:{fallback_port}. "
-                "Update serverUrl in the Chrome Extension popup if using it simultaneously."
-            )
-            port = fallback_port
-        config = uvicorn.Config(studio_app, host=bind_host, port=port, log_level="warning")
-        server = uvicorn.Server(config)
-        server_thread = threading.Thread(target=server.run, name="yt-dubber-server", daemon=True)
-        server_thread.start()
-        if not _wait_for_server(client_host, port, timeout=12.0):
-            raise RuntimeError(f"Timed out waiting for Studio server on http://{client_host}:{port}")
-
-    url = f"http://{client_host}:{port}"
     try:
+        if not args.smoke_test and _probe_existing_dubber(client_host, port):
+            print(f"[yt-tech-dubber] Attached to running server at http://{client_host}:{port}")
+        else:
+            if not args.smoke_test and _is_port_open(client_host, port):
+                fallback_port = _pick_free_port(bind_host)
+                print(
+                    f"[yt-tech-dubber] Port {port} is busy; using http://{client_host}:{fallback_port}. "
+                    "Update serverUrl in the Chrome Extension popup if using it simultaneously."
+                )
+                port = fallback_port
+            # log_config=None prevents Uvicorn's formatter from crashing on sys.stdout.isatty() in --noconsole builds
+            config = uvicorn.Config(
+                studio_app,
+                host=bind_host,
+                port=port,
+                log_level="warning",
+                log_config=None,
+            )
+            server = uvicorn.Server(config)
+            server_thread = threading.Thread(target=server.run, name="yt-dubber-server", daemon=True)
+            server_thread.start()
+            if not _wait_for_server(client_host, port, timeout=15.0):
+                raise RuntimeError(f"Timed out waiting for Studio server on http://{client_host}:{port}")
+
+        url = f"http://{client_host}:{port}"
+        if args.smoke_test:
+            return _run_smoke_test(url)
+
         if args.browser:
             webbrowser.open(url)
             if server_thread is not None:
@@ -191,8 +272,17 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"[yt-tech-dubber] pywebview unavailable ({exc}); falling back to app window.")
                 if not _launch_app_mode_browser(url):
                     webbrowser.open(url)
+        return 0
     except KeyboardInterrupt:
-        pass
+        return 0
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(tb, file=sys.stderr, flush=True)
+        if not args.smoke_test and is_frozen():
+            _show_error_dialog(
+                f"Failed to start yt-tech-dubber Studio:\n{exc}\n\nLog: {get_log_file_path()}"
+            )
+        return 1
     finally:
         if server is not None:
             server.should_exit = True
@@ -201,4 +291,4 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

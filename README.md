@@ -37,6 +37,19 @@ Copy-Item .env.example .env
 3. Click **Load unpacked** and select `yt-tech-dubber\chrome_extension`.
 4. Open any English technical video on YouTube while Desktop Studio or `live_server.py` is running.
 
+## Building a Shareable Windows Release (Zero Setup for Friends)
+
+```powershell
+# Install PyInstaller once (build tool)
+.\.venv\Scripts\python.exe -m pip install "pyinstaller>=6.10.0"
+
+# Build portable dist/yt-tech-dubber/ + dist/yt-tech-dubber-v2.0-win64.zip
+# Bundles Python, pywebview, yt-dlp, real ffmpeg/ffprobe, chrome_extension/, and zero private keys.
+.\.venv\Scripts\python.exe build_release.py
+```
+
+Friends simply unzip `yt-tech-dubber-v2.0-win64.zip`, double-click `yt-tech-dubber.exe`, and enter their own free API key inside **Settings -> مفاتيح الذكاء الاصطناعي**.
+
 ## Running Tests
 
 ```powershell

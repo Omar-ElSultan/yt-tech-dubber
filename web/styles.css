@@ -348,6 +348,84 @@ button:disabled {
   cursor: not-allowed;
 }
 
+/* Calm zero-key setup banner (hidden when at least one provider key is configured) */
+.setup-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--border-strong);
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+.setup-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* API Keys section inside Settings Drawer */
+.keys-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.key-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.key-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.key-status {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.key-status.ok {
+  color: var(--status-ok);
+}
+
+.key-input {
+  height: 34px;
+  padding: 0 10px;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-align: left;
+}
+
+.key-input::placeholder {
+  color: var(--ink-muted);
+}
+
+.keys-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+
 /* Workspace Views */
 .workspace {
   flex: 1;

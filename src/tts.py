@@ -27,6 +27,7 @@ from src.models import (
     TTSEngine,
     VOICE_PRESETS,
 )
+from src import paths as _paths
 
 _WINDOWS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RATE_RE = re.compile(r"^([+-]?\d+)%?$")
@@ -256,7 +257,11 @@ def synthesize_speech_gemini(
     mp3_path.parent.mkdir(parents=True, exist_ok=True)
 
     if client is None:
-        load_dotenv(override=False)
+        env_path = _paths.get_env_file_path()
+        if env_path.exists():
+            load_dotenv(dotenv_path=env_path, override=False)
+        else:
+            load_dotenv(override=False)
         key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
         if not key:
             raise RuntimeError("GEMINI_API_KEY is not configured for Gemini Native TTS.")
@@ -441,7 +446,11 @@ def synthesize_speech_edge(
 
 
 def _has_gemini_api_key() -> bool:
-    load_dotenv(override=False)
+    env_path = _paths.get_env_file_path()
+    if env_path.exists():
+        load_dotenv(dotenv_path=env_path, override=False)
+    else:
+        load_dotenv(override=False)
     return bool((os.environ.get("GEMINI_API_KEY") or "").strip())
 
 

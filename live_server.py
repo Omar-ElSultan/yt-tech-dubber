@@ -46,6 +46,12 @@ from src.models import (
     TranscriptCue,
     VideoProbeInfo,
 )
+from src.paths import (
+    configure_bundled_binaries,
+    get_default_output_dir,
+    get_env_file_path,
+    get_web_dir,
+)
 from src.realtime import LiveSessionManager
 from src.transcript import TranscriptExtractionError
 from src.tts import default_voice_for_env, list_voice_choices
@@ -53,10 +59,29 @@ from src.tts import default_voice_for_env, list_voice_choices
 APP_VERSION = "2.0.0"
 DEFAULT_LIVE_HOST = "127.0.0.1"
 DEFAULT_LIVE_PORT = 8765
-WEB_DIR = Path(__file__).resolve().parent / "web"
+WEB_DIR = get_web_dir()
 STUDIO_INDEX_PATH = WEB_DIR / "index.html"
-DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "outputs"
+DEFAULT_OUTPUT_DIR = get_default_output_dir()
 STUDIO_CONFIG_FILENAME = "_studio_config.json"
+
+ALLOWED_API_KEY_VARS: tuple[str, ...] = (
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "NVIDIA_API_KEY",
+    "OPENROUTER_API_KEY",
+    "FREEAI_API_KEY",
+    "CUSTOM_OPENAI_BASE_URL",
+    "CUSTOM_OPENAI_MODEL",
+)
+_SECRET_KEY_VARS = frozenset(
+    {
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "NVIDIA_API_KEY",
+        "OPENROUTER_API_KEY",
+        "FREEAI_API_KEY",
+    }
+)
 
 _LOCAL_ORIGIN_RE = re.compile(r"^http://(127\.0\.0\.1|localhost)(:\d+)?$")
 _RESTRICTED_PREFIXES = ("/api/system", "/api/library", "/api/jobs")
@@ -117,6 +142,73 @@ class RevealPayload(BaseModel):
     open_folder: bool = False
 
 
+class SystemKeysPayload(BaseModel):
+    values: dict[str, str] = Field(default_factory=dict)
+    clear: list[str] = Field(default_factory=list)
+
+
+def _mask_key_value(name: str, value: str) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return ""
+    if name not in _SECRET_KEY_VARS:
+        return cleaned
+    if len(cleaned) <= 8:
+        return "*" * len(cleaned)
+    return f"{cleaned[:4]}...{cleaned[-3:]}"
+
+
+def _read_keys_status(env_path: Path) -> dict[str, Any]:
+    keys_info: dict[str, dict[str, Any]] = {}
+    for var in ALLOWED_API_KEY_VARS:
+        raw = (os.environ.get(var) or "").strip()
+        keys_info[var] = {
+            "configured": bool(raw),
+            "masked": _mask_key_value(var, raw),
+            "is_secret": var in _SECRET_KEY_VARS,
+        }
+    return {
+        "keys": keys_info,
+        "env_path": str(env_path),
+    }
+
+
+def _update_env_file(env_path: Path, updates: dict[str, str], clears: set[str]) -> None:
+    """Atomically update or remove allowlisted keys in .env while preserving unrelated lines."""
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    seen_keys: set[str] = set()
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            new_lines.append(line)
+            continue
+        key_part = stripped.split("=", 1)[0].strip()
+        if key_part in clears:
+            continue
+        if key_part in updates:
+            new_lines.append(f"{key_part}={updates[key_part]}")
+            seen_keys.add(key_part)
+            continue
+        new_lines.append(line)
+
+    for key, val in updates.items():
+        if key not in seen_keys and key not in clears:
+            new_lines.append(f"{key}={val}")
+
+    content = "\n".join(new_lines).rstrip() + ("\n" if new_lines else "")
+    tmp_path = env_path.with_name(f".{env_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        tmp_path.replace(env_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def _load_persisted_output_dir(default_dir: Path) -> Path:
     cfg_path = default_dir / STUDIO_CONFIG_FILENAME
     if cfg_path.exists():
@@ -145,7 +237,37 @@ def _persist_output_dir(default_dir: Path, chosen: Path) -> None:
 
 
 def _pick_folder_native(initial_dir: Path) -> tuple[str | None, str | None]:
-    """Open native Windows folder picker in an isolated subprocess to avoid STA/Win32 conflicts."""
+    """Open native Windows folder picker without tkinter or sys.executable -c (frozen-safe)."""
+    if sys.platform == "win32":
+        escaped_init = str(initial_dir).replace("'", "''")
+        ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$dlg.Description = 'Select Output Folder'; "
+            f"if (Test-Path '{escaped_init}') {{ $dlg.SelectedPath = '{escaped_init}' }}; "
+            "$dlg.ShowNewFolderButton = $true; "
+            "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }"
+        )
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                creationflags=creationflags,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or "").strip() or f"Exit code {proc.returncode}"
+                return None, err
+            selected = (proc.stdout or "").strip()
+            return (selected if selected else None), None
+        except Exception as exc:
+            return None, str(exc)
+
     script = (
         "import sys, tkinter as tk; from tkinter import filedialog; "
         "root = tk.Tk(); root.withdraw(); root.attributes('-topmost', True); "
@@ -205,10 +327,11 @@ def create_live_app(
     probe_fn: Callable[[str], VideoProbeInfo] = probe_video_formats,
 ) -> FastAPI:
     """Create the FastAPI v2 app for Desktop Studio, Live Watch, Download & Merge, and Extension."""
-    session_manager = manager or LiveSessionManager()
+    configure_bundled_binaries()
+    requested_dir = Path(output_dir).resolve()
+    session_manager = manager or LiveSessionManager(cache_root=requested_dir / "_live_cache")
     jobs = job_manager or DownloadJobManager(session_manager=session_manager)
     config_lock = threading.Lock()
-    requested_dir = Path(output_dir).resolve()
     use_persistence = requested_dir == DEFAULT_OUTPUT_DIR.resolve()
     initial_dir = _load_persisted_output_dir(requested_dir) if use_persistence else requested_dir
     state = {"output_dir": initial_dir}
@@ -321,6 +444,50 @@ def create_live_app(
         if err:
             return {"path": None, "error": err}
         return {"path": selected}
+
+    @app.get("/api/system/keys")
+    async def get_system_keys() -> dict[str, Any]:
+        return _read_keys_status(get_env_file_path())
+
+    @app.post("/api/system/keys")
+    async def update_system_keys(payload: SystemKeysPayload) -> dict[str, Any]:
+        allowed = set(ALLOWED_API_KEY_VARS)
+        updates: dict[str, str] = {}
+        for k, v in (payload.values or {}).items():
+            if k not in allowed:
+                raise HTTPException(status_code=400, detail=f"Unsupported key variable: {k}")
+            cleaned = str(v or "").strip()
+            if "\n" in cleaned or "\r" in cleaned:
+                raise HTTPException(status_code=400, detail=f"Invalid characters in {k}")
+            if cleaned:
+                updates[k] = cleaned
+
+        clears: set[str] = set()
+        for k in payload.clear or []:
+            if k not in allowed:
+                raise HTTPException(status_code=400, detail=f"Unsupported key variable: {k}")
+            clears.add(k)
+            updates.pop(k, None)
+
+        env_path = get_env_file_path()
+        try:
+            _update_env_file(env_path, updates, clears)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to save API keys: {exc}") from exc
+
+        for k in clears:
+            os.environ.pop(k, None)
+        for k, v in updates.items():
+            os.environ[k] = v
+
+        # Force live sessions & router lookup to pick up newly saved keys cleanly
+        cfg = RouterConfig.from_env(load_dotenv_file=False)
+        status = _read_keys_status(env_path)
+        status["configured_providers"] = [p.value for p in cfg.configured_providers()]
+        status["default_voice"] = (
+            "Charon" if (os.environ.get("GEMINI_API_KEY") or "").strip() else "ar-EG-ShakirNeural"
+        )
+        return status
 
     @app.post("/api/system/reveal")
     async def reveal_path(payload: RevealPayload) -> dict[str, Any]:

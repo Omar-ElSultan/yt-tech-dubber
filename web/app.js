@@ -234,9 +234,80 @@
     }
   }
 
+  const KEY_INPUT_MAP = [
+    ["GEMINI_API_KEY", "key-gemini"],
+    ["GROQ_API_KEY", "key-groq"],
+    ["OPENROUTER_API_KEY", "key-openrouter"],
+    ["NVIDIA_API_KEY", "key-nvidia"],
+  ];
+
+  async function loadSystemKeys() {
+    try {
+      const res = await fetch("/api/system/keys");
+      if (!res.ok) return;
+      const data = await res.json();
+      const keys = data.keys || {};
+      for (const [envName] of KEY_INPUT_MAP) {
+        const badge = $(`key-status-${envName}`);
+        if (!badge) continue;
+        const info = keys[envName];
+        if (info && info.configured) {
+          badge.textContent = info.masked || "مُفعل";
+          badge.classList.add("ok");
+        } else {
+          badge.textContent = "غير مُعد";
+          badge.classList.remove("ok");
+        }
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }
+
+  async function saveSystemKeys() {
+    const values = {};
+    for (const [envName, inputId] of KEY_INPUT_MAP) {
+      const el = $(inputId);
+      const val = el ? el.value.trim() : "";
+      if (val) values[envName] = val;
+    }
+    const feedback = $("keys-feedback");
+    if (!Object.keys(values).length) {
+      feedback.className = "inline-feedback err";
+      feedback.textContent = "أدخل مفتاحاً واحداً على الأقل.";
+      return;
+    }
+    $("save-keys-btn").disabled = true;
+    feedback.className = "inline-feedback";
+    feedback.textContent = "جاري الحفظ...";
+    try {
+      const res = await fetch("/api/system/keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ values }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "تعذّر حفظ المفاتيح.");
+      for (const [, inputId] of KEY_INPUT_MAP) {
+        const el = $(inputId);
+        if (el) el.value = "";
+      }
+      feedback.className = "inline-feedback ok";
+      feedback.textContent = "تم حفظ المفاتيح.";
+      await loadSystemKeys();
+      await loadHealth();
+    } catch (err) {
+      feedback.className = "inline-feedback err";
+      feedback.textContent = err.message || "فشل الحفظ.";
+    } finally {
+      $("save-keys-btn").disabled = false;
+    }
+  }
+
   function setDrawerOpen(open) {
     $("settings-drawer").classList.toggle("hidden", !open);
     $("drawer-backdrop").classList.toggle("hidden", !open);
+    if (open) loadSystemKeys();
   }
 
   // ------------------------------------------------------------------
@@ -261,6 +332,12 @@
 
       if (data.output_dir) {
         $("output-dir-input").value = data.output_dir;
+      }
+
+      const configuredList = Array.isArray(data.configured_providers) ? data.configured_providers : [];
+      const banner = $("setup-banner");
+      if (banner && !state.bannerDismissed) {
+        banner.classList.toggle("hidden", configuredList.length > 0);
       }
 
       const voiceSel = $("voice-select");
@@ -1278,6 +1355,12 @@
     $("settings-open-btn").addEventListener("click", () => setDrawerOpen(true));
     $("settings-close-btn").addEventListener("click", () => setDrawerOpen(false));
     $("drawer-backdrop").addEventListener("click", () => setDrawerOpen(false));
+    $("save-keys-btn").addEventListener("click", saveSystemKeys);
+    $("setup-banner-btn").addEventListener("click", () => setDrawerOpen(true));
+    $("setup-banner-dismiss").addEventListener("click", () => {
+      state.bannerDismissed = true;
+      $("setup-banner").classList.add("hidden");
+    });
 
     for (const id of ["style-select", "tts-engine-select", "voice-select", "provider-select", "rate-select"]) {
       $(id).addEventListener("change", saveStoredSettings);

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>yt-tech-dubber Studio — Live Synced Player</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.0.1" />
 </head>
 <body>
   <div class="studio-shell">
@@ -70,6 +70,22 @@
         </button>
       </div>
     </header>
+
+    <!-- Calm zero-key onboarding banner (shown only when zero AI keys are configured) -->
+    <div id="setup-banner" class="setup-banner hidden" role="status">
+      <div class="setup-banner-text">
+        <span>لم يتم إعداد أي مفتاح ذكاء اصطناعي بعد. أضف مفتاحاً مجانياً (مثل Gemini أو Groq) لتفعيل الترجمة والدبلجة.</span>
+      </div>
+      <div class="setup-banner-actions">
+        <button id="setup-banner-btn" class="btn-outline" type="button">إضافة مفتاح API مجاني</button>
+        <button id="setup-banner-dismiss" class="icon-btn-sm" type="button" aria-label="إغلاق التنبيه">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+    </div>
 
     <!-- Main Workspace (fixed 100vh inner scroll panes) -->
     <main class="workspace">
@@ -415,6 +431,50 @@
         <div class="drawer-divider"></div>
 
         <div class="drawer-section">
+          <h3>مفاتيح الذكاء الاصطناعي</h3>
+          <div class="keys-form">
+            <div class="key-field">
+              <label class="key-label" for="key-gemini">
+                <span><bdi dir="ltr">Gemini</bdi> (موصى به للصوت المصري)</span>
+                <span class="key-status" id="key-status-GEMINI_API_KEY">—</span>
+              </label>
+              <input id="key-gemini" class="key-input" type="password" dir="ltr" autocomplete="off" placeholder="GEMINI_API_KEY" />
+            </div>
+
+            <div class="key-field">
+              <label class="key-label" for="key-groq">
+                <span><bdi dir="ltr">Groq</bdi></span>
+                <span class="key-status" id="key-status-GROQ_API_KEY">—</span>
+              </label>
+              <input id="key-groq" class="key-input" type="password" dir="ltr" autocomplete="off" placeholder="GROQ_API_KEY" />
+            </div>
+
+            <div class="key-field">
+              <label class="key-label" for="key-openrouter">
+                <span><bdi dir="ltr">OpenRouter</bdi></span>
+                <span class="key-status" id="key-status-OPENROUTER_API_KEY">—</span>
+              </label>
+              <input id="key-openrouter" class="key-input" type="password" dir="ltr" autocomplete="off" placeholder="OPENROUTER_API_KEY" />
+            </div>
+
+            <div class="key-field">
+              <label class="key-label" for="key-nvidia">
+                <span><bdi dir="ltr">NVIDIA NIM</bdi></span>
+                <span class="key-status" id="key-status-NVIDIA_API_KEY">—</span>
+              </label>
+              <input id="key-nvidia" class="key-input" type="password" dir="ltr" autocomplete="off" placeholder="NVIDIA_API_KEY" />
+            </div>
+
+            <div class="keys-actions">
+              <span id="keys-feedback" class="inline-feedback" role="status"></span>
+              <button id="save-keys-btn" class="btn-outline active" type="button">حفظ المفاتيح</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="drawer-divider"></div>
+
+        <div class="drawer-section">
           <h3>البيئة المحلية</h3>
           <dl class="diag-list">
             <div class="diag-stack">
@@ -447,6 +507,6 @@
   </div>
 
   <script src="https://www.youtube.com/iframe_api"></script>
-  <script src="/static/app.js?v=2.0"></script>
+  <script src="/static/app.js?v=2.0.1"></script>
 </body>
 </html>
