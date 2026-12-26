@@ -87,6 +87,21 @@
     }
   }
 
+  const MIC_SVG =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/>' +
+    '<path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>';
+
+  const GEAR_SVG =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="3"/>' +
+    '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>';
+
+  function setToggleLabel(btn, text) {
+    const labelSpan = btn.querySelector(".ytd-toggle-text");
+    if (labelSpan) labelSpan.textContent = text;
+  }
+
   function setUiStatus(mode, text) {
     const btn = document.getElementById("ytd-live-toggle");
     const status = document.getElementById("ytd-live-status");
@@ -94,12 +109,12 @@
       btn.classList.remove("active", "buffering");
       if (mode === "active") {
         btn.classList.add("active");
-        btn.textContent = "🟢 إيقاف الدبلجة";
+        setToggleLabel(btn, "إيقاف الدبلجة");
       } else if (mode === "buffering") {
         btn.classList.add("buffering");
-        btn.textContent = "⏳ جاري التجهيز...";
+        setToggleLabel(btn, "جاري التجهيز");
       } else {
-        btn.textContent = "🎙️ دبلج مصري";
+        setToggleLabel(btn, state.settings.style === "msa" ? "دبلجة فصحى" : "دبلجة مصرية");
       }
     }
     if (status) {
@@ -114,14 +129,23 @@
     const duckVal = document.getElementById("ytd-duck-label");
     const subEl = document.getElementById("ytd-sub-check");
     const openLink = document.getElementById("ytd-open-local-player");
+    const dlLink = document.getElementById("ytd-open-download-studio");
     if (styleEl) styleEl.value = state.settings.style;
     if (duckEl) duckEl.value = String(state.settings.duckVolume);
     if (duckVal) duckVal.textContent = `${state.settings.duckVolume}%`;
     if (subEl) subEl.checked = Boolean(state.settings.showSubtitles);
+    const vid = getWatchVideoId();
+    const base = (state.settings.serverUrl || DEFAULT_SETTINGS.serverUrl).replace(/\/+$/, "");
     if (openLink) {
-      const vid = getWatchVideoId();
-      const base = (state.settings.serverUrl || DEFAULT_SETTINGS.serverUrl).replace(/\/+$/, "");
       openLink.href = vid ? `${base}/?v=${encodeURIComponent(vid)}` : base;
+    }
+    const idleLabel = state.settings.style === "msa" ? "دبلجة فصحى" : "دبلجة مصرية";
+    const toggleBtn = document.getElementById("ytd-live-toggle");
+    if (toggleBtn && !state.enabled) {
+      setToggleLabel(toggleBtn, idleLabel);
+    }
+    if (dlLink) {
+      dlLink.href = vid ? `${base}/?v=${encodeURIComponent(vid)}&tab=download` : `${base}/?tab=download`;
     }
   }
 
@@ -140,14 +164,14 @@
       dock.innerHTML = `
         <div id="ytd-live-panel">
           <div class="ytd-field">
-            <label>الأسلوب</label>
+            <label>الأسلوب العربي</label>
             <select id="ytd-style-select">
-              <option value="egyptian">عامية مصرية تقنية (Egyptian)</option>
-              <option value="msa">فصحى بسيطة (MSA)</option>
+              <option value="egyptian">عامية مصرية تقنية</option>
+              <option value="msa">فصحى بسيطة</option>
             </select>
           </div>
           <div class="ytd-field">
-            <label>صوت يوتيوب الأصلي: <span id="ytd-duck-label">12%</span></label>
+            <label>صوت يوتيوب الأصلي: <bdi dir="ltr" class="ytd-mono" id="ytd-duck-label">12%</bdi></label>
             <input id="ytd-duck-range" type="range" min="0" max="100" value="12" />
           </div>
           <label class="ytd-check-row">
@@ -155,12 +179,15 @@
             <span>إظهار النص العربي فوق الفيديو</span>
           </label>
           <a id="ytd-open-local-player" class="ytd-link-btn" href="http://127.0.0.1:8765" target="_blank" rel="noopener">
-            🎬 فتح الفيديو في المشغل المحلي المتزامن
+            فتح في المشغل المحلي
+          </a>
+          <a id="ytd-open-download-studio" class="ytd-link-btn" href="http://127.0.0.1:8765/?tab=download" target="_blank" rel="noopener">
+            تحميل ودمج بجودات متعددة
           </a>
         </div>
         <div id="ytd-live-row">
-          <button id="ytd-live-toggle" type="button">🎙️ دبلج مصري</button>
-          <button id="ytd-live-gear" type="button" title="إعدادات الدبلجة">⚙️</button>
+          <button id="ytd-live-toggle" type="button">${MIC_SVG}<span class="ytd-toggle-text">دبلجة مصرية</span></button>
+          <button id="ytd-live-gear" type="button" title="إعدادات الدبلجة" aria-label="إعدادات الدبلجة">${GEAR_SVG}</button>
           <span id="ytd-live-status"></span>
         </div>
       `;

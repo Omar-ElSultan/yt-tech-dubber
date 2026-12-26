@@ -240,13 +240,17 @@ def test_fastapi_live_server_endpoints_end_to_end(tmp_path: Path) -> None:
     app = create_live_app(manager=manager)
 
     with TestClient(app) as client:
-        # 1. Local Live Synced Player HTML
+        # 1. Local Live Synced Player HTML + JS module
         home = client.get("/")
         assert home.status_code == 200
         assert "Live Synced Player" in home.text
-        assert "cueVideoById" in home.text
-        assert "${seg.text}" not in home.text  # ensure no raw caption HTML interpolation
+        assert "/static/app.js" in home.text
         assert home.headers.get("Access-Control-Allow-Private-Network") == "true"
+
+        app_js = client.get("/static/app.js")
+        assert app_js.status_code == 200
+        assert "cueVideoById" in app_js.text
+        assert "${seg.text}" not in app_js.text  # ensure no raw caption HTML interpolation
 
         # 2. Health endpoint
         health = client.get("/api/health")

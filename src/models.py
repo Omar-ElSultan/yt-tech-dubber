@@ -249,3 +249,97 @@ class DubbedSegment:
     audio_path: Path
     audio_duration: float
     provider: str
+
+
+class ExportKind(str, Enum):
+    """Kind of downloadable output produced by a Download Merge Job."""
+
+    VIDEO_DUBBED = "video_dubbed"
+    VIDEO_ONLY = "video_only"
+    AUDIO_DUBBED = "audio_dubbed"
+
+
+class OutputFormat(str, Enum):
+    """Supported Export Formats for video and audio-only outputs."""
+
+    MP4 = "mp4"
+    MKV = "mkv"
+    WEBM = "webm"
+    MP3 = "mp3"
+    M4A = "m4a"
+    WAV = "wav"
+    OPUS = "opus"
+
+
+VIDEO_OUTPUT_FORMATS: frozenset[OutputFormat] = frozenset(
+    {OutputFormat.MP4, OutputFormat.MKV, OutputFormat.WEBM}
+)
+AUDIO_OUTPUT_FORMATS: frozenset[OutputFormat] = frozenset(
+    {OutputFormat.MP3, OutputFormat.M4A, OutputFormat.WAV, OutputFormat.OPUS}
+)
+
+
+class AudioMixMode(str, Enum):
+    """How the Arabic dubbing track combines with the source video's English audio."""
+
+    VOICEOVER_DUCK = "voiceover_duck"
+    REPLACE = "replace"
+    DUAL_TRACK = "dual_track"
+
+
+class JobStage(str, Enum):
+    """Lifecycle stage for a background Download Merge Job."""
+
+    QUEUED = "queued"
+    PROBING = "probing"
+    DOWNLOADING = "downloading"
+    DUBBING = "dubbing"
+    MERGING = "merging"
+    DONE = "done"
+    ERROR = "error"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True)
+class VideoFormatOption:
+    """A single selectable resolution tier reported by yt-dlp probing."""
+
+    height: int
+    label: str
+    fps: int | None
+    ext: str
+    vcodec: str
+    filesize_approx: int | None
+    format_selector: str
+
+
+@dataclass(frozen=True)
+class VideoProbeInfo:
+    """Metadata and available quality tiers extracted from a Source Video."""
+
+    video_id: str
+    title: str
+    channel: str
+    duration: float
+    thumbnail_url: str
+    qualities: tuple[VideoFormatOption, ...]
+    has_english_captions: bool
+
+
+@dataclass(frozen=True)
+class DownloadMergeRequest:
+    """Parameters for a background Download Merge Job."""
+
+    url: str
+    export_kind: ExportKind = ExportKind.VIDEO_DUBBED
+    quality_height: int = 1080
+    output_format: OutputFormat = OutputFormat.MP4
+    audio_mix_mode: AudioMixMode = AudioMixMode.VOICEOVER_DUCK
+    duck_volume_pct: int = 12
+    embed_subtitles: bool = True
+    provider: ProviderName = ProviderName.AUTO
+    style: ArabicStyle = ArabicStyle.EGYPTIAN
+    tts_engine: TTSEngine = TTSEngine.AUTO
+    voice: str = DEFAULT_GEMINI_VOICE_ID
+    rate: int | str = DEFAULT_SPEECH_RATE
+    output_dir: Path = Path("outputs")

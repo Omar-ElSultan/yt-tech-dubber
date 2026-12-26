@@ -207,9 +207,10 @@ def build_app() -> gr.Blocks:
             "# yt-tech-dubber\n"
             "Convert English technical & AI YouTube videos into natural spoken Arabic podcast audio "
             "while keeping every English technical term intact.\n\n"
-            "> **Want Real-Time Synced YouTube Dubbing while watching?** "
-            "Run `python live_server.py --open` (or double-click `start_live_dubber.bat`) "
-            "for the built-in Live Synced Player + Chrome Extension."
+            "> **yt-tech-dubber v2 Desktop Studio:** "
+            "Run `python desktop_app.py` (or double-click `start_desktop_app.bat`) "
+            "for Live Synced Watching, multi-quality Download & Dub Merge (`MP4`/`MKV`/`WEBM`/`MP3`/`M4A`/`WAV`/`OPUS`), "
+            "Local Library, and Chrome Extension backend."
         )
         provider_badge = gr.Markdown(_configured_providers_badge())
 

@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>yt-tech-dubber Studio — Live Synced Player</title>
+  <link rel="stylesheet" href="/static/styles.css?v=2.0" />
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top Chrome: single 52px toolbar -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <svg class="brand-mark" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/>
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+          <line x1="12" y1="19" x2="12" y2="22"/>
+        </svg>
+        <span class="brand-name"><bdi dir="ltr">yt-tech-dubber</bdi></span>
+        <span class="version-tag"><bdi dir="ltr">v2.0</bdi></span>
+      </div>
+
+      <nav class="tab-switcher" role="tablist" aria-label="أقسام التطبيق">
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="live" id="tab-btn-live" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="6 4 20 12 6 20 6 4"/>
+          </svg>
+          <span>المشاهدة المباشرة</span>
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="download" id="tab-btn-download" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <path d="M5 20h14"/>
+          </svg>
+          <span>التحميل والدمج</span>
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="library" id="tab-btn-library" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
+          </svg>
+          <span>المكتبة</span>
+        </button>
+      </nav>
+
+      <div class="topbar-url">
+        <input
+          id="url-input"
+          class="url-field"
+          type="text"
+          dir="ltr"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="https://www.youtube.com/watch?v=..."
+          aria-label="رابط فيديو يوتيوب"
+        />
+        <button id="primary-action-btn" class="btn-accent" type="button">تشغيل مباشر</button>
+      </div>
+
+      <div class="topbar-end">
+        <div class="conn-indicator" id="conn-indicator" title="حالة الخادم المحلي">
+          <span class="dot" id="conn-dot"></span>
+          <span id="conn-label">اتصال</span>
+        </div>
+        <button id="settings-open-btn" class="icon-btn" type="button" title="الإعدادات" aria-label="الإعدادات">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace (fixed 100vh inner scroll panes) -->
+    <main class="workspace">
+      <!-- TAB 1: LIVE WATCH -->
+      <section class="view active" id="view-live" role="tabpanel" aria-labelledby="tab-btn-live">
+        <div class="live-grid">
+          <div class="monitor-column">
+            <div class="monitor-frame">
+              <div id="yt-player"></div>
+              <div id="monitor-empty" class="monitor-empty">
+                <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="4" width="20" height="16" rx="2"/>
+                  <polygon points="10 9 16 12 10 15 10 9"/>
+                </svg>
+                <p class="empty-title">أدخل رابط فيديو YouTube واضغط تشغيل مباشر</p>
+                <p class="empty-meta">يتم تجهيز أول مقطع خلال ثوانٍ مع تخزين مؤقت للمقاطع التالية.</p>
+              </div>
+            </div>
+
+            <!-- Compact 44px Audio Mixer & Sync Rail -->
+            <div class="mixer-rail">
+              <button id="toggle-dub-btn" class="btn-outline active" type="button" disabled>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                </svg>
+                <span id="toggle-dub-label">الدبلجة مفعلة</span>
+              </button>
+
+              <div class="mixer-slider-group">
+                <label for="duck-slider">الأصلي</label>
+                <input id="duck-slider" type="range" min="0" max="100" value="12" />
+                <span class="mono-val"><bdi dir="ltr" id="duck-val">12%</bdi></span>
+              </div>
+
+              <div class="mixer-slider-group">
+                <label for="dub-vol-slider">العربي</label>
+                <input id="dub-vol-slider" type="range" min="0" max="100" value="100" />
+                <span class="mono-val"><bdi dir="ltr" id="dub-vol-val">100%</bdi></span>
+              </div>
+
+              <div class="mixer-spacer"></div>
+
+              <div class="sync-status">
+                <span class="dot" id="live-status-dot"></span>
+                <span id="live-status-text">جاهز</span>
+              </div>
+
+              <button id="send-to-download-btn" class="btn-ghost" type="button" title="تحميل ودمج هذا الفيديو">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12"/>
+                  <polyline points="7 10 12 15 17 10"/>
+                  <path d="M5 20h14"/>
+                </svg>
+                <span>تحميل ودمج</span>
+              </button>
+            </div>
+
+            <!-- Live Subtitle Strip -->
+            <div class="subtitle-strip">
+              <div class="subtitle-head">
+                <span>النص العربي المتزامن</span>
+                <span class="mono-val muted"><bdi dir="ltr" id="buffer-stats-val">0 / 0</bdi></span>
+              </div>
+              <div id="live-caption-text" class="subtitle-text muted">بانتظار تشغيل الفيديو</div>
+            </div>
+          </div>
+
+          <!-- Right Rail: Segment Timeline -->
+          <aside class="timeline-rail">
+            <div class="rail-header">
+              <span>المقاطع الزمنية</span>
+              <span class="mono-val muted"><bdi dir="ltr" id="seg-counter-val">0</bdi></span>
+            </div>
+            <div id="transcript-list" class="transcript-list">
+              <div class="rail-empty">ستظهر هنا المقاطع المقسّمة زمنياً بعد تحميل الفيديو.</div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- TAB 2: DOWNLOAD & MERGE -->
+      <section class="view" id="view-download" role="tabpanel" aria-labelledby="tab-btn-download">
+        <div class="download-grid">
+          <div class="config-pane">
+            <!-- Probe Video Preview Header -->
+            <div class="probe-card" id="probe-card">
+              <div class="probe-thumb-wrap">
+                <img id="probe-thumb" class="probe-thumb hidden" alt="" />
+                <div id="probe-thumb-empty" class="probe-thumb-empty">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="4" width="20" height="16" rx="2"/>
+                    <path d="M10 9l5 3-5 3V9Z"/>
+                  </svg>
+                </div>
+              </div>
+              <div class="probe-info">
+                <h1 id="probe-title" class="probe-title">افحص رابط الفيديو لعرض الجودات المتاحة</h1>
+                <div class="probe-meta" id="probe-meta">
+                  <span id="probe-channel">لم يتم الفحص بعد</span>
+                  <span class="sep" aria-hidden="true">|</span>
+                  <span class="mono-val"><bdi dir="ltr" id="probe-duration">00:00</bdi></span>
+                  <span class="sep" aria-hidden="true">|</span>
+                  <span id="probe-captions">الترجمة الإنجليزية: غير محددة</span>
+                </div>
+              </div>
+              <button id="probe-btn" class="btn-outline" type="button">فحص الجودات</button>
+            </div>
+
+            <!-- Export Configurator Matrix -->
+            <div class="form-panel">
+              <div class="form-row">
+                <label class="form-label">نوع التصدير</label>
+                <div class="segmented" id="export-kind-group" role="radiogroup" aria-label="نوع التصدير">
+                  <button type="button" class="seg-btn active" data-kind="video_dubbed">فيديو + دبلجة</button>
+                  <button type="button" class="seg-btn" data-kind="video_only">فيديو أصلي فقط</button>
+                  <button type="button" class="seg-btn" data-kind="audio_dubbed">صوت دبلجة فقط</button>
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="form-field" id="quality-field">
+                  <label class="form-label" for="quality-select">جودة الفيديو</label>
+                  <select id="quality-select" dir="ltr">
+                    <option value="2160">2160p (4K)</option>
+                    <option value="1440">1440p (2K)</option>
+                    <option value="1080" selected>1080p (Full HD)</option>
+                    <option value="720">720p (HD)</option>
+                    <option value="480">480p</option>
+                    <option value="360">360p</option>
+                  </select>
+                </div>
+
+                <div class="form-field">
+                  <label class="form-label" for="format-select">الصيغة</label>
+                  <select id="format-select" dir="ltr">
+                    <option value="mp4" selected>MP4</option>
+                    <option value="mkv">MKV</option>
+                    <option value="webm">WEBM</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-grid-2" id="mix-row">
+                <div class="form-field">
+                  <label class="form-label" for="mix-mode-select">وضع مزج الصوت</label>
+                  <select id="mix-mode-select">
+                    <option value="voiceover_duck" selected>دبلجة مع خفض الصوت الأصلي (Voice-Over)</option>
+                    <option value="replace">استبدال كامل (صوت عربي فقط)</option>
+                    <option value="dual_track">مساران صوتيان (عربي + إنجليزي في MP4/MKV)</option>
+                  </select>
+                </div>
+
+                <div class="form-field" id="duck-export-field">
+                  <label class="form-label label-inline-val" for="export-duck-slider">
+                    <span>مستوى الصوت الأصلي</span>
+                    <bdi dir="ltr" class="mono-val" id="export-duck-val">12%</bdi>
+                  </label>
+                  <div class="range-wrap">
+                    <input id="export-duck-slider" type="range" min="0" max="40" value="12" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-row-inline" id="subtitle-row">
+                <label class="checkbox-label">
+                  <input id="embed-srt-check" type="checkbox" checked />
+                  <span>حفظ الترجمة العربية المتزامنة (<bdi dir="ltr">.srt</bdi>) وتضمينها في <bdi dir="ltr">MP4/MKV</bdi></span>
+                </label>
+              </div>
+
+              <div class="form-field">
+                <label class="form-label" for="output-dir-input">مجلد الحفظ</label>
+                <div class="path-row">
+                  <input id="output-dir-input" type="text" dir="ltr" readonly />
+                  <button id="pick-folder-btn" class="btn-outline" type="button">تغيير المجلد</button>
+                  <button id="open-output-dir-btn" class="btn-ghost" type="button" title="فتح المجلد في Explorer">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+                      <polyline points="15 3 21 3 21 9"/>
+                      <line x1="10" y1="14" x2="21" y2="3"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="form-footer">
+                <div id="download-feedback" class="inline-feedback" role="status"></div>
+                <button id="start-job-btn" class="btn-accent btn-lg" type="button">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3v12"/>
+                    <polyline points="7 10 12 15 17 10"/>
+                    <path d="M5 20h14"/>
+                  </svg>
+                  <span>بدء التحميل والدمج</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Rail: Jobs Queue -->
+          <aside class="jobs-rail">
+            <div class="rail-header">
+              <span>مهام التحميل والدمج</span>
+              <span class="mono-val muted"><bdi dir="ltr" id="jobs-counter-val">0</bdi></span>
+            </div>
+            <div id="jobs-list" class="jobs-list">
+              <div class="rail-empty">لا توجد مهام حالياً. اختر الجودة والصيغة وابدأ التصدير.</div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- TAB 3: LIBRARY -->
+      <section class="view" id="view-library" role="tabpanel" aria-labelledby="tab-btn-library">
+        <div class="library-layout">
+          <div class="library-toolbar">
+            <div class="segmented" id="library-filter-group">
+              <button type="button" class="seg-btn active" data-filter="all">الكل</button>
+              <button type="button" class="seg-btn" data-filter="video">فيديو</button>
+              <button type="button" class="seg-btn" data-filter="audio">صوت</button>
+              <button type="button" class="seg-btn" data-filter="text">نصوص وترجمة</button>
+            </div>
+
+            <div class="library-actions">
+              <button id="lib-refresh-btn" class="btn-outline" type="button">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 1 1-3-6.7L21 8"/>
+                  <polyline points="21 3 21 8 16 8"/>
+                </svg>
+                <span>تحديث</span>
+              </button>
+              <button id="lib-open-folder-btn" class="btn-ghost" type="button">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
+                </svg>
+                <span>فتح المجلد</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="library-body">
+            <div class="library-table-wrap">
+              <table class="library-table">
+                <thead>
+                  <tr>
+                    <th>الملف</th>
+                    <th class="col-narrow">الصيغة</th>
+                    <th class="col-narrow">الحجم</th>
+                    <th class="col-date">آخر تعديل</th>
+                    <th class="col-actions">إجراءات</th>
+                  </tr>
+                </thead>
+                <tbody id="library-tbody">
+                  <tr>
+                    <td colspan="5" class="table-empty">المكتبة فارغة حالياً.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <aside class="preview-pane" id="preview-pane">
+              <div class="rail-header">
+                <span>المعاينة الداخلية</span>
+                <button id="preview-close-btn" class="icon-btn-sm hidden" type="button" aria-label="إغلاق المعاينة">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="18" y1="6" x2="6" y2="18"/>
+                    <line x1="6" y1="6" x2="18" y2="18"/>
+                  </svg>
+                </button>
+              </div>
+              <div class="preview-content" id="preview-content">
+                <div class="rail-empty">اختر أي فيديو أو ملف صوتي أو نص من الجدول لمعاينته مباشرة.</div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Slide-over Settings Drawer -->
+    <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+    <aside id="settings-drawer" class="settings-drawer hidden" aria-label="إعدادات الدبلجة">
+      <div class="drawer-header">
+        <h2>إعدادات الدبلجة</h2>
+        <button id="settings-close-btn" class="icon-btn" type="button" aria-label="إغلاق">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="drawer-body">
+        <div class="form-field">
+          <label class="form-label" for="style-select">الأسلوب العربي</label>
+          <select id="style-select">
+            <option value="egyptian" selected>عامية مصرية تقنية</option>
+            <option value="msa">فصحى بسيطة</option>
+          </select>
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="tts-engine-select">محرك الصوت</label>
+          <select id="tts-engine-select">
+            <option value="auto" selected>تلقائي (Gemini ثم Edge)</option>
+            <option value="gemini">Gemini Native TTS</option>
+            <option value="edge">Microsoft Edge TTS</option>
+          </select>
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="voice-select">الصوت</label>
+          <select id="voice-select" dir="ltr">
+            <option value="Charon">Gemini - Charon (ar-EG)</option>
+          </select>
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="provider-select">مزود الترجمة</label>
+          <select id="provider-select">
+            <option value="auto" selected>تلقائي (Fallback Chain)</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="groq">Groq</option>
+            <option value="nvidia">NVIDIA NIM</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="freeai">FreeAI</option>
+            <option value="custom">Custom OpenAI</option>
+          </select>
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="rate-select">سرعة النطق</label>
+          <select id="rate-select" dir="ltr">
+            <option value="-5%">-5%</option>
+            <option value="+0%">0%</option>
+            <option value="+5%" selected>+5%</option>
+            <option value="+10%">+10%</option>
+            <option value="+15%">+15%</option>
+          </select>
+        </div>
+
+        <div class="drawer-divider"></div>
+
+        <div class="drawer-section">
+          <h3>البيئة المحلية</h3>
+          <dl class="diag-list">
+            <div class="diag-stack">
+              <dt>المزودات المفعّلة</dt>
+              <dd class="mono-val" dir="ltr" id="diag-providers">—</dd>
+            </div>
+            <div>
+              <dt><bdi dir="ltr">FFmpeg</bdi></dt>
+              <dd id="diag-ffmpeg">—</dd>
+            </div>
+            <div>
+              <dt><bdi dir="ltr">yt-dlp</bdi></dt>
+              <dd id="diag-ytdlp">—</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="drawer-divider"></div>
+
+        <div class="drawer-section">
+          <h3>إضافة Chrome</h3>
+          <ol class="ext-steps">
+            <li>افتح <code dir="ltr">chrome://extensions</code></li>
+            <li>فعّل <bdi dir="ltr">Developer mode</bdi></li>
+            <li>اختر <bdi dir="ltr">Load unpacked</bdi> ثم مجلد <code dir="ltr">chrome_extension</code></li>
+          </ol>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script src="https://www.youtube.com/iframe_api"></script>
+  <script src="/static/app.js?v=2.0"></script>
+</body>
+</html>

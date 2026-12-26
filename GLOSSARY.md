@@ -51,3 +51,23 @@ _Avoid_: Cue cluster, audio slice
 **Live Dubbing Session**:
 A stateful real-time dubbing session for a **Source Video** that maintains a rolling priority prefetch buffer and persistent disk cache of time-aligned Arabic audio segments shared by the Local Live Synced Player and Chrome Extension.
 _Avoid_: Stream job, live pipeline
+
+**Video Probe Info**:
+Format and metadata snapshot extracted from a YouTube **Source Video** via `yt-dlp` (title, channel, duration, thumbnail, available height/codec tiers, and English caption availability) prior to downloading.
+_Avoid_: Video dump, info dict
+
+**Export Format**:
+The output container or audio encoding chosen for a **Download Merge Job** (`mp4`, `mkv`, `webm` for video; `mp3`, `m4a`, `wav`, `opus` for audio-only).
+_Avoid_: File type, extension string
+
+**Audio Mix Mode**:
+How the time-aligned Arabic dubbing track combines with the source video's original English audio during muxing: `voiceover_duck` (Arabic over ducked English), `replace` (Arabic only), or `dual_track` (separate selectable Arabic and English streams in MP4/MKV).
+_Avoid_: Sound mode, merge style
+
+**Download Merge Job**:
+A background task that downloads the selected video quality (when requested), reuses cached or synthesizes missing Arabic **Timed Segments**, assembles a sample-accurate WAV timeline, and muxes the final **Export Format** with optional `.srt` subtitles.
+_Avoid_: Export job, render task
+
+**Desktop Studio**:
+The native Windows `pywebview` application (`desktop_app.py`) hosting the unslop **Live Watch**, **Download & Merge**, and **Local Library** interface backed by `live_server.py`.
+_Avoid_: Wrapper app, web shell

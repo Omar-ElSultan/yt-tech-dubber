@@ -90,13 +90,17 @@ def resolve_voice(voice: str, *, engine: TTSEngine = TTSEngine.EDGE) -> str:
     return DEFAULT_EDGE_VOICE_ID
 
 
-def _slugify_filename(title: str, max_len: int = 72) -> str:
+def slugify_filename(title: str, max_len: int = 72) -> str:
+    """Convert an arbitrary video title into a clean, Windows-safe filename stem."""
     cleaned = _WINDOWS_ILLEGAL_RE.sub(" ", (title or "").strip())
     cleaned = re.sub(r"\s+", "_", cleaned)
     cleaned = re.sub(r"_+", "_", cleaned).strip("._ ")
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip("._ ")
     return cleaned
+
+
+_slugify_filename = slugify_filename
 
 
 def build_output_paths(

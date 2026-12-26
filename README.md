@@ -1,49 +1,41 @@
-# yt-tech-dubber
+# yt-tech-dubber v2.0
 
-Convert English technical and AI YouTube videos into natural, high-quality Arabic podcast/dubbing audio — both **Real-Time while watching YouTube** (Local Live Synced Player + Chrome Extension) and **Offline/Batch** (Gradio Web UI + CLI) — while strictly preserving English technical terminology (`AI`, `Agent`, `Harness`, `Prompt`, `API`, `CLI`, `Workflow`, `Tokens`, `MCP`, `Model Routing`, `Fine-tuning`, `RAG`, `GitHub`, `Docker`).
+Desktop Studio & real-time Arabic technical dubbing workstation for YouTube videos — built with **unslop** design discipline, live synced playback, multi-quality video downloading + time-aligned dub merging (`MP4`, `MKV`, `WEBM`, `MP3`, `M4A`, `WAV`, `OPUS`), a local media library, and a companion Chrome Extension.
 
-## Features
+## Features (v2.0)
 
-- **Real-Time Synced YouTube Dubbing (2 Modes)**:
-  1. **Chrome Extension (`chrome_extension/`)**: Adds a **"🎙️ دبلج مصري"** button directly inside `youtube.com`, ducks the original English track to 12%, syncs Play / Pause / Seek / Speed automatically, and shows optional Arabic captions.
-  2. **Local Live Synced Player (`live_server.py`)**: Built-in dark-mode YouTube IFrame Player with timestamped Arabic transcript timeline, click-to-jump, rolling prefetch buffer, and disk segment cache (no browser extension required).
-- **Any YouTube URL**: Supports `youtube.com/watch?v=...`, `youtu.be/...`, Shorts, embeds, and live links; fetches title automatically without a YouTube API key.
-- **Multi-Provider Free AI Router + Automatic Fallback**: Supports Google Gemini (`gemini-3.5-flash-lite`), Groq (`llama-3.3-70b-versatile`), NVIDIA NIM, OpenRouter, FreeAI, and Custom OpenAI-compatible endpoints with automatic 429/error fallback.
-- **Strict Tech-Arabic Rules + Deterministic TTS Safety**: Supports **Full Translation**, **Audio Summary**, and **Live Synced Segments** in **Egyptian Tech Arabic** or **Clean MSA**, stripping all Markdown deterministically before TTS.
-- **Studio Arabic TTS**: Uses **Gemini Native TTS** (`ar-EG` studio voices: `Charon`, `Orus`, `Puck`, `Kore`, `Aoede`) for authentic Egyptian Arabic + crisp English code-switching, with automatic fallback to free **Microsoft `edge-tts`**.
+- **Native Desktop Studio (`desktop_app.py`)**: Double-click `start_desktop_app.bat` (or run `python desktop_app.py`) to open the `pywebview` native Windows studio window with automatic fallback to Edge/Chrome `--app` mode.
+- **Live Synced Watching**: Watch YouTube videos directly with real-time Arabic dubbing, rolling prefetch buffer, persistent disk segment cache (`outputs/_live_cache/`), audio ducking, synced Arabic subtitles, and clickable segment timeline.
+- **Multi-Quality Download & Dub Merge**: Probe available YouTube resolutions (`2160p/4K`, `1440p/2K`, `1080p`, `720p`, `480p`, `360p`) via `yt-dlp`, download the chosen quality, reuse cached Arabic segments automatically, assemble a sample-accurate WAV timeline, and mux via `ffmpeg` into:
+  - **Video + Dubbed Audio**: `MP4`, `MKV`, `WEBM`
+  - **Original Video Only**: `MP4`, `MKV`, `WEBM`
+  - **Audio Dub Only**: `MP3`, `M4A`, `WAV`, `OPUS`
+  - **Audio Mix Modes**: Voice-Over Ducking (`0%–40%`, default `12%`), Replace (Arabic Only), or Dual Audio Tracks (`ara` + `eng` in `MP4`/`MKV`)
+  - **Arabic Subtitles**: UTF-8 `.srt` sidecar plus soft-embedded `mov_text` (`MP4`) or `srt` (`MKV`)
+- **Local Library**: Filter, preview (`<video>`, `<audio>`, `.srt`/`.txt`), reveal in Explorer, or delete exported files safely.
+- **Chrome Extension v2 (`chrome_extension/`)**: Adds an unslop floating dubbing dock inside `youtube.com` with browser-side transcript extraction, audio ducking, and direct jump links into Desktop Studio.
+- **Strict Tech-Arabic Rules & Studio TTS**: Preserves English technical terminology verbatim, sanitizes Markdown deterministically before TTS, and uses **Gemini Native TTS** (`Charon`, `Orus`, `Puck`, `Kore`, `Aoede`) with automatic fallback to **Microsoft `edge-tts`**.
+- **Legacy Batch Tools**: Gradio Web UI (`app.py`) and CLI (`cli.py`) remain fully supported.
 
-## Quick Start — Real-Time YouTube Watching
-
-```powershell
-# Start the local real-time dubbing server AND open the Local Live Synced Player:
-.\.venv\Scripts\python.exe live_server.py --open
-# (Or simply double-click start_live_dubber.bat on Windows)
-```
-
-- **Local Live Synced Player**: Opens automatically at `http://127.0.0.1:8765`.
-- **Chrome Extension (inside `youtube.com`)**:
-  1. Open `chrome://extensions` in Chrome.
-  2. Enable **Developer mode** (top right).
-  3. Click **Load unpacked** and select `yt-tech-dubber\chrome_extension`.
-  4. Open any English tech video on YouTube and click **"🎙️ دبلج مصري"** (while `live_server.py` is running).
-
-## Quick Start — Offline Full-Video Dubbing (Gradio Web UI & CLI)
+## Quick Start
 
 ```powershell
-# 1. Activate virtual environment
-.\.venv\Scripts\Activate.ps1
+# 1. Install dependencies
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-# 2. Configure at least one free API key
+# 2. Configure at least one API key in .env
 Copy-Item .env.example .env
 
-# 3. Launch the local Gradio Web UI (full MP3 + script export)
-python app.py
-
-# Or use the CLI directly
-python cli.py "https://www.youtube.com/watch?v=VIDEO_ID"
+# 3. Launch v2 Desktop Studio (native window + Chrome Extension backend)
+.\.venv\Scripts\python.exe desktop_app.py
+# Or double-click start_desktop_app.bat
 ```
 
-Generated scripts (`.txt`), full audio files (`.mp3`), and live segment caches (`_live_cache/`) are saved cleanly inside `outputs/`.
+### Chrome Extension Setup
+1. Open `chrome://extensions` in Chrome.
+2. Enable **Developer mode**.
+3. Click **Load unpacked** and select `yt-tech-dubber\chrome_extension`.
+4. Open any English technical video on YouTube while Desktop Studio or `live_server.py` is running.
 
 ## Running Tests
 

@@ -1,0 +1,390 @@
+"""Tests for v2 DownloadJobManager, FastAPI v2 endpoints, library security, and unslop UI guards."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import time
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from live_server import create_live_app
+from src.jobs import DownloadJobManager, resolve_library_file
+from src.llm_router import LLMProvider, LLMRouter
+from src.models import (
+    AudioMixMode,
+    DownloadMergeRequest,
+    ExportKind,
+    JobStage,
+    OutputFormat,
+    TTSEngine,
+    VideoFormatOption,
+    VideoProbeInfo,
+)
+from src.realtime import LiveSessionManager
+
+
+class _TimedFakeApi:
+    def fetch(self, video_id: str, languages: list[str] | None = None) -> list[Any]:
+        return [
+            SimpleNamespace(text="Welcome to our AI Agents walkthrough.", start=0.0, duration=1.5),
+            SimpleNamespace(text="Now we connect MCP and Docker.", start=1.5, duration=1.5),
+        ]
+
+
+class _FakeLLM(LLMProvider):
+    name = "gemini"
+    model = "gemini-test"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def generate(self, system_prompt: str, user_prompt: str) -> str:
+        self.calls += 1
+        return "أهلاً بيكم في شرح AI Agents و MCP مع Docker."
+
+
+class _FakeWavEdge:
+    def __init__(self, text: str, voice: str, *, rate: str, calls: list[int]) -> None:
+        self._calls = calls
+
+    def save_sync(self, out_path: str) -> None:
+        self._calls.append(1)
+        with wave.open(out_path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x01\x00" * 12000)
+
+
+def _make_tiny_mp4(path: Path) -> Path:
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.5:size=320x180:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=330:duration=2.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(path),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return path
+
+
+def _wait_job(client: TestClient, job_id: str, timeout: float = 20.0) -> dict[str, Any]:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        data = client.get(f"/api/jobs/{job_id}").json()
+        if data["stage"] in ("done", "error", "cancelled"):
+            return data
+        time.sleep(0.15)
+    raise AssertionError(f"Job {job_id} did not finish within {timeout}s")
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required")
+def test_v2_job_manager_and_api_end_to_end_reuses_cache_and_cleans_tmp(tmp_path: Path) -> None:
+    out_dir = tmp_path / "outputs"
+    cache_dir = out_dir / "_live_cache"
+    llm = _FakeLLM()
+    tts_calls: list[int] = []
+
+    def _fake_probe(url: str) -> VideoProbeInfo:
+        return VideoProbeInfo(
+            video_id="dQw4w9WgXcQ",
+            title="Agents & MCP Lab",
+            channel="Dev Studio",
+            duration=125.0,
+            thumbnail_url="https://example.com/thumb.jpg",
+            qualities=(
+                VideoFormatOption(1080, "1080p (Full HD)", 30, "mp4", "avc1", 15_000_000, "best"),
+                VideoFormatOption(720, "720p (HD)", 30, "mp4", "avc1", 8_000_000, "best"),
+            ),
+            has_english_captions=True,
+        )
+
+    def _fake_download(url: str, *, quality_height: int, output_format: OutputFormat, dest_dir: Path, on_progress: Any, cancel_event: Any) -> Path:
+        on_progress(0.5, "halfway")
+        return _make_tiny_mp4(dest_dir / "source.mp4")
+
+    sess_mgr = LiveSessionManager(
+        router_factory=lambda: LLMRouter({"gemini": llm}),
+        transcript_api_cls=_TimedFakeApi,
+        http_get_json=lambda _u, _t: {"title": "Agents & MCP Lab"},
+        communicator_factory=lambda text, voice, rate: _FakeWavEdge(text, voice, rate=rate, calls=tts_calls),
+        cache_root=cache_dir,
+        auto_fit_duration=False,
+    )
+    job_mgr = DownloadJobManager(
+        session_manager=sess_mgr,
+        download_fn=_fake_download,
+        title_fn=lambda _vid: "Agents & MCP Lab",
+    )
+    app = create_live_app(sess_mgr, job_manager=job_mgr, output_dir=out_dir, probe_fn=_fake_probe)
+
+    with TestClient(app) as client:
+        # Health reports v2.0.0
+        health = client.get("/api/health").json()
+        assert health["version"] == "2.0.0"
+        assert health["ffmpeg_available"] is True
+
+        # Probe endpoint returns structured qualities
+        probe_resp = client.post("/api/probe", json={"url": "https://youtu.be/dQw4w9WgXcQ"})
+        assert probe_resp.status_code == 200
+        assert probe_resp.json()["qualities"][0]["height"] == 1080
+
+        # Invalid kind/format mismatch -> 400
+        bad_job = client.post(
+            "/api/jobs",
+            json={
+                "url": "https://youtu.be/dQw4w9WgXcQ",
+                "export_kind": "video_dubbed",
+                "output_format": "mp3",
+            },
+        )
+        assert bad_job.status_code == 400
+
+        # DUAL_TRACK + WEBM -> 400
+        bad_webm = client.post(
+            "/api/jobs",
+            json={
+                "url": "https://youtu.be/dQw4w9WgXcQ",
+                "export_kind": "video_dubbed",
+                "output_format": "webm",
+                "audio_mix_mode": "dual_track",
+            },
+        )
+        assert bad_webm.status_code == 400
+
+        # Origin guard blocks cross-origin access to local system/library/jobs routes
+        yt_origin = {"Origin": "https://www.youtube.com"}
+        assert client.get("/api/system/config", headers=yt_origin).status_code == 403
+        assert client.get("/api/library", headers=yt_origin).status_code == 403
+        assert client.get("/api/jobs", headers=yt_origin).status_code == 403
+        # While keeping /api/health and /api/sessions accessible to extension
+        assert client.get("/api/health", headers=yt_origin).status_code == 200
+
+        # Start real video+dub merge job (MP4, ducked voice-over, embedded SRT)
+        start = client.post(
+            "/api/jobs",
+            json={
+                "url": "https://youtu.be/dQw4w9WgXcQ",
+                "export_kind": "video_dubbed",
+                "quality_height": 720,
+                "output_format": "mp4",
+                "audio_mix_mode": "voiceover_duck",
+                "duck_volume_pct": 12,
+                "embed_subtitles": True,
+                "tts_engine": "edge",
+                "voice": "ar-EG-ShakirNeural",
+            },
+        )
+        assert start.status_code == 200
+        job_id = start.json()["job_id"]
+        finished = _wait_job(client, job_id)
+        assert finished["stage"] == JobStage.DONE.value, finished
+        assert finished["output_filename"].endswith("_720p_ar.mp4")
+        assert Path(finished["output_path"]).exists()
+        assert Path(finished["srt_path"]).exists()
+        assert Path(finished["script_path"]).exists()
+        # Temp dir cleaned up
+        assert not (out_dir / "_tmp" / job_id).exists()
+
+        # Run second job (audio-only MP3) and verify cache reuse (zero extra LLM/TTS calls)
+        llm_before = llm.calls
+        tts_before = len(tts_calls)
+        start_audio = client.post(
+            "/api/jobs",
+            json={
+                "url": "https://youtu.be/dQw4w9WgXcQ",
+                "export_kind": "audio_dubbed",
+                "output_format": "mp3",
+                "tts_engine": "edge",
+                "voice": "ar-EG-ShakirNeural",
+            },
+        )
+        audio_done = _wait_job(client, start_audio.json()["job_id"])
+        assert audio_done["stage"] == JobStage.DONE.value, audio_done
+        assert audio_done["output_filename"].endswith("_ar.mp3")
+        assert llm.calls == llm_before
+        assert len(tts_calls) == tts_before
+
+        # Library lists exported files and serves/deletes safely
+        lib = client.get("/api/library").json()
+        names = [f["filename"] for f in lib["files"]]
+        assert finished["output_filename"] in names
+        assert audio_done["output_filename"] in names
+
+        # GET /api/jobs returns both completed jobs
+        jobs_list = client.get("/api/jobs").json()["jobs"]
+        assert len(jobs_list) >= 2
+
+        # VIDEO_ONLY export remuxes container cleanly
+        vo_start = client.post(
+            "/api/jobs",
+            json={
+                "url": "https://youtu.be/dQw4w9WgXcQ",
+                "export_kind": "video_only",
+                "quality_height": 720,
+                "output_format": "mkv",
+            },
+        )
+        assert vo_start.status_code == 200
+        vo_done = _wait_job(client, vo_start.json()["job_id"])
+        assert vo_done["stage"] == JobStage.DONE.value, vo_done
+        assert vo_done["output_filename"].endswith("_720p.mkv")
+
+        # Cancel endpoint marks job cancelled cleanly
+        cancel_resp = client.post(f"/api/jobs/{vo_done['job_id']}/cancel")
+        assert cancel_resp.status_code == 200
+
+        # System config GET matches updated dir
+        stream = client.get(f"/api/library/file/{audio_done['output_filename']}")
+        assert stream.status_code == 200
+        assert "attachment" not in (stream.headers.get("content-disposition") or "").lower()
+        assert len(stream.content) > 100
+
+        # Path traversal & dotfile protection
+        assert client.get("/api/library/file/..%2F.env").status_code in (400, 404)
+        assert client.get("/api/library/file/.env").status_code == 400
+        assert client.delete("/api/library/file/..%2F.env").status_code in (400, 404)
+        assert client.post("/api/system/reveal", json={"filename": "../.env"}).status_code == 400
+
+        # Delete works
+        del_resp = client.delete(f"/api/library/file/{audio_done['output_filename']}")
+        assert del_resp.status_code == 200
+        assert del_resp.json()["deleted"] is True
+
+        # System config updates and reads output_dir
+        alt_dir = tmp_path / "alt_exports"
+        cfg = client.post("/api/system/config", json={"output_dir": str(alt_dir)})
+        assert cfg.status_code == 200
+        assert Path(cfg.json()["output_dir"]) == alt_dir.resolve()
+        assert Path(client.get("/api/system/config").json()["output_dir"]) == alt_dir.resolve()
+
+
+def test_resolve_library_file_blocks_traversal_and_dotfiles_but_allows_ellipsis(tmp_path: Path) -> None:
+    root = tmp_path / "out"
+    root.mkdir()
+    with pytest.raises(ValueError):
+        resolve_library_file(root, "../secret.env")
+    with pytest.raises(ValueError):
+        resolve_library_file(root, ".env")
+    with pytest.raises(ValueError):
+        resolve_library_file(root, "script.py")
+    with pytest.raises(ValueError):
+        resolve_library_file(root, "sub/file.mp4")
+    with pytest.raises(ValueError):
+        resolve_library_file(root, "..\\secret.env")
+    assert resolve_library_file(root, "ok_video.mp4") == (root / "ok_video.mp4").resolve()
+    ellipsis_name = "Wait..._What_dQw4w9WgXcQ_1080p_ar.mp4"
+    assert resolve_library_file(root, ellipsis_name) == (root / ellipsis_name).resolve()
+
+
+def test_desktop_app_helpers() -> None:
+    import desktop_app
+
+    assert desktop_app._normalize_client_host("0.0.0.0") == "127.0.0.1"
+    assert desktop_app._normalize_client_host("::") == "127.0.0.1"
+    assert desktop_app._normalize_client_host("127.0.0.1") == "127.0.0.1"
+
+    free_port = desktop_app._pick_free_port("127.0.0.1")
+    assert isinstance(free_port, int) and free_port > 0
+    assert desktop_app._probe_existing_dubber("127.0.0.1", free_port, timeout=0.3) is False
+    browser = desktop_app._find_chromium_app_browser()
+    assert browser is None or Path(browser).exists()
+
+
+def test_failed_merge_leaves_no_orphan_script_or_srt(tmp_path: Path) -> None:
+    out_dir = tmp_path / "orphan_test"
+    llm = _FakeLLM()
+    tts_calls: list[int] = []
+
+    def _boom_merge(**_kwargs: Any) -> Path:
+        raise RuntimeError("Simulated FFmpeg failure")
+
+    sess_mgr = LiveSessionManager(
+        router_factory=lambda: LLMRouter({"gemini": llm}),
+        transcript_api_cls=_TimedFakeApi,
+        http_get_json=lambda _u, _t: {"title": "Fail Merge"},
+        communicator_factory=lambda text, voice, rate: _FakeWavEdge(text, voice, rate=rate, calls=tts_calls),
+        cache_root=out_dir / "_live_cache",
+        auto_fit_duration=False,
+    )
+    job_mgr = DownloadJobManager(
+        session_manager=sess_mgr,
+        download_fn=lambda url, *, quality_height, output_format, dest_dir, on_progress, cancel_event: _make_tiny_mp4(dest_dir / "source.mp4"),
+        merge_fn=_boom_merge,
+        title_fn=lambda _vid: "Fail Merge",
+    )
+    app = create_live_app(sess_mgr, job_manager=job_mgr, output_dir=out_dir)
+    with TestClient(app) as client:
+        start = client.post(
+            "/api/jobs",
+            json={
+                "url": "https://youtu.be/dQw4w9WgXcQ",
+                "export_kind": "video_dubbed",
+                "output_format": "mp4",
+                "tts_engine": "edge",
+                "voice": "ar-EG-ShakirNeural",
+            },
+        )
+        done = _wait_job(client, start.json()["job_id"])
+        assert done["stage"] == JobStage.ERROR.value
+        assert client.get("/api/library").json()["files"] == []
+
+
+def test_unslop_ui_static_guards_for_studio_and_extension() -> None:
+    repo = Path(__file__).resolve().parent.parent
+    targets = [
+        repo / "web" / "index.html",
+        repo / "web" / "styles.css",
+        repo / "web" / "app.js",
+        repo / "chrome_extension" / "popup.html",
+        repo / "chrome_extension" / "popup.js",
+        repo / "chrome_extension" / "content.js",
+        repo / "chrome_extension" / "styles.css",
+    ]
+
+    emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+    slop_colors = ("#0284c7", "#2563eb", "violet-", "indigo-", "fuchsia-", "linear-gradient")
+
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
+        assert not emoji_re.search(text), f"Found emoji in {path.name}"
+        assert "backdrop-filter" not in text, f"Found backdrop-filter slop in {path.name}"
+        for banned in slop_colors:
+            assert banned not in text.lower(), f"Found banned slop token '{banned}' in {path.name}"
+
+    styles = (repo / "web" / "styles.css").read_text(encoding="utf-8")
+    assert "letter-spacing: 0" in styles
+    assert "#111110" in styles
+    assert "#d97706" in styles
+    assert "Dubai" in styles
+
+    index_html = (repo / "web" / "index.html").read_text(encoding="utf-8")
+    assert 'dir="ltr"' in index_html
+    assert "<bdi" in index_html
+    assert "Live Synced Player" in index_html
