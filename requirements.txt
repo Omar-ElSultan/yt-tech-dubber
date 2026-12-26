@@ -1,0 +1,7 @@
+youtube-transcript-api>=1.2.0
+google-genai>=1.0.0
+openai>=1.60.0
+edge-tts>=7.0.0
+gradio>=6.0.0
+python-dotenv>=1.0.1
+pytest>=8.3.0
