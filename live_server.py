@@ -59,7 +59,7 @@ from src.paths import (
 )
 from src.realtime import LiveSessionManager
 from src.transcript import TranscriptExtractionError
-from src.tts import default_voice_for_env, list_voice_choices
+from src.tts import default_voice_for_env, list_voice_choices, reset_tts_runtime_state
 
 DEFAULT_LIVE_HOST = "127.0.0.1"
 DEFAULT_LIVE_PORT = 8765
@@ -494,13 +494,13 @@ def create_live_app(
         for k, v in updates.items():
             os.environ[k] = v
 
-        # Force live sessions & router lookup to pick up newly saved keys cleanly
+        # Force live sessions, TTS cooldowns & router lookup to pick up newly saved keys cleanly
+        reset_tts_runtime_state()
+        session_manager.close_all()
         cfg = RouterConfig.from_env(load_dotenv_file=False)
         status = _read_keys_status(env_path)
         status["configured_providers"] = [p.value for p in cfg.configured_providers()]
-        status["default_voice"] = (
-            "Charon" if (os.environ.get("GEMINI_API_KEY") or "").strip() else "ar-EG-ShakirNeural"
-        )
+        status["default_voice"] = default_voice_for_env()
         return status
 
     @app.get("/api/system/dependencies")
@@ -729,6 +729,16 @@ def create_live_app(
     @app.get("/api/jobs/{job_id}")
     async def get_job(job_id: str) -> dict[str, Any]:
         item = jobs.get_job(job_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        return item
+
+    @app.post("/api/jobs/{job_id}/retry")
+    async def retry_job(job_id: str) -> dict[str, Any]:
+        try:
+            item = jobs.retry_job(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if item is None:
             raise HTTPException(status_code=404, detail="Job not found.")
         return item

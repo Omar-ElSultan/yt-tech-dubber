@@ -54,6 +54,7 @@
     autoDepInstallTriggered: false,
     depsPollTimer: null,
     depsRunning: false,
+    settingsInitialized: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -299,6 +300,20 @@
       feedback.textContent = "تم حفظ المفاتيح.";
       await loadSystemKeys();
       await loadHealth();
+      if (values.GEMINI_API_KEY && $("tts-engine-select").value !== "edge") {
+        const voiceSel = $("voice-select");
+        const curVoice = voiceSel ? voiceSel.value : "";
+        const targetVoice = data.default_voice || "Charon";
+        if (
+          voiceSel &&
+          (!curVoice || curVoice.startsWith("ar-")) &&
+          [...voiceSel.options].some((o) => o.value === targetVoice)
+        ) {
+          voiceSel.value = targetVoice;
+          saveStoredSettings();
+          feedback.textContent = "تم حفظ المفاتيح وتفعيل صوت Gemini المصري.";
+        }
+      }
     } catch (err) {
       feedback.className = "inline-feedback err";
       feedback.textContent = err.message || "فشل الحفظ.";
@@ -481,16 +496,31 @@
 
       const voiceSel = $("voice-select");
       if (Array.isArray(data.voices) && data.voices.length) {
+        const prevVoice = state.settingsInitialized ? voiceSel.value : "";
         voiceSel.textContent = "";
+        let matchedPrev = false;
         for (const v of data.voices) {
           const opt = document.createElement("option");
           opt.value = v.id;
           opt.textContent = formatVoiceLabel(v);
-          if (v.id === data.default_voice) opt.selected = true;
+          if (state.settingsInitialized && prevVoice && v.id === prevVoice) {
+            opt.selected = true;
+            matchedPrev = true;
+          } else if ((!state.settingsInitialized || !prevVoice) && v.id === data.default_voice) {
+            opt.selected = true;
+          }
           voiceSel.appendChild(opt);
         }
+        if (state.settingsInitialized && !matchedPrev && data.default_voice) {
+          if ([...voiceSel.options].some((o) => o.value === data.default_voice)) {
+            voiceSel.value = data.default_voice;
+          }
+        }
       }
-      applyStoredSettings(loadStoredSettings());
+      if (!state.settingsInitialized) {
+        applyStoredSettings(loadStoredSettings());
+        state.settingsInitialized = true;
+      }
     } catch {
       $("conn-dot").className = "dot err";
       $("conn-label").textContent = "غير متصل";
@@ -1174,7 +1204,7 @@
       track.appendChild(fill);
       card.appendChild(track);
 
-      const foot = createEl("div", "job-foot");
+      const foot = createEl("div", job.stage === "error" ? "job-foot job-foot-error" : "job-foot");
       const msg = createEl(
         "span",
         job.stage === "error" ? "err-text" : "",
@@ -1196,6 +1226,24 @@
           }
         });
         actions.appendChild(cancelBtn);
+      } else if (job.stage === "error" || job.stage === "cancelled") {
+        const retryBtn = createEl("button", "btn-ghost", "إعادة المحاولة");
+        retryBtn.type = "button";
+        retryBtn.addEventListener("click", async () => {
+          retryBtn.disabled = true;
+          try {
+            const res = await fetch(`/api/jobs/${job.job_id}/retry`, { method: "POST" });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || "تعذّرت إعادة المحاولة.");
+            setDownloadFeedback("ok", "تمت إعادة جدولة المهمة من آخر مقطع محفوظ.");
+            await loadJobs();
+            ensureJobsPolling();
+          } catch (err) {
+            setDownloadFeedback("err", err.message || "تعذّرت إعادة المحاولة.");
+            retryBtn.disabled = false;
+          }
+        });
+        actions.appendChild(retryBtn);
       } else if (job.stage === "done" && job.output_filename) {
         const sizeBdi = createEl("bdi", "mono-val muted", formatBytes(job.filesize_bytes));
         sizeBdi.dir = "ltr";

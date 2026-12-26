@@ -12,8 +12,10 @@ from src.models import DEFAULT_VOICE_ID, EDGE_VOICE_PRESETS, GEMINI_VOICE_PRESET
 from src.tts import (
     build_output_paths,
     format_speech_rate,
+    reset_tts_runtime_state,
     save_dubbing_output,
     synthesize_speech,
+    synthesize_speech_edge,
     synthesize_speech_gemini,
 )
 
@@ -215,3 +217,136 @@ def test_synthesize_speech_chunks_long_scripts_and_preserves_order(tmp_path: Pat
 
     assert len(seen) >= 3
     assert out.read_bytes() == "".join(f"[{p}]" for p in seen).encode("utf-8")
+
+
+def test_synthesize_speech_edge_retries_single_piece_transient_1006(tmp_path: Path) -> None:
+    calls: list[tuple[str, str]] = []
+
+    class FlakySinglePieceEdge:
+        def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
+            calls.append((voice, text))
+            self._attempt = len(calls)
+
+        async def stream(self):
+            if self._attempt == 1:
+                raise RuntimeError(
+                    "The service closed the connection before sending any audio "
+                    "(close code 1006, received: turn.start, response)."
+                )
+            yield {"type": "audio", "data": b"OK-ON-RETRY"}
+
+    out = synthesize_speech_edge(
+        "مقطع واحد قصير للاختبار.",
+        tmp_path / "retry_single.mp3",
+        voice="ar-EG-ShakirNeural",
+        communicator_factory=FlakySinglePieceEdge,
+    )
+    assert out.read_bytes() == b"OK-ON-RETRY"
+    assert len(calls) == 2
+    assert calls[0][0] == "ar-EG-ShakirNeural"
+    assert calls[1][0] == "ar-EG-ShakirNeural"
+
+
+def test_synthesize_speech_edge_falls_back_to_alternate_arabic_voice_on_1006(tmp_path: Path) -> None:
+    seen_voices: list[str] = []
+
+    class FailingShakirEdge:
+        def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
+            seen_voices.append(voice)
+            self._voice = voice
+
+        async def stream(self):
+            if self._voice == "ar-EG-ShakirNeural":
+                raise RuntimeError("close code 1006, received: turn.start, response")
+            yield {"type": "audio", "data": b"HAMDAN-MP3"}
+
+    out = synthesize_speech_edge(
+        "اختبار التحويل التلقائي بين الأصوات العربية.",
+        tmp_path / "voice_failover.mp3",
+        voice="ar-EG-ShakirNeural",
+        communicator_factory=FailingShakirEdge,
+    )
+    assert out.read_bytes() == b"HAMDAN-MP3"
+    assert "ar-EG-ShakirNeural" in seen_voices
+    assert "ar-AE-HamdanNeural" in seen_voices
+
+
+def test_synthesize_speech_edge_formats_friendly_arabic_error_when_all_voices_fail(tmp_path: Path) -> None:
+    class Always1006Edge:
+        def __init__(self, text: str, voice: str, *, rate: str = "+0%") -> None:
+            pass
+
+        async def stream(self):
+            raise RuntimeError("close code 1006, received: turn.start, response")
+            yield  # pragma: no cover
+
+    with pytest.raises(RuntimeError) as exc_info:
+        synthesize_speech_edge(
+            "نص سيفشل على كل الأصوات.",
+            tmp_path / "all_fail.mp3",
+            voice="ar-EG-ShakirNeural",
+            communicator_factory=Always1006Edge,
+        )
+    msg = str(exc_info.value)
+    assert "Gemini" in msg
+    assert "إعادة المحاولة" in msg
+
+
+def test_synthesize_speech_gemini_retries_429_and_auto_cooldown_skips_dead_gemini(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reset_tts_runtime_state()
+    try:
+        # Part 1: Gemini retries transient 429 and succeeds
+        attempts: list[str] = []
+        fake_pcm = b"\x00\x00" * 2400
+
+        class Flaky429Models:
+            def generate_content(self, **kwargs):
+                attempts.append(kwargs["model"])
+                if len(attempts) == 1:
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED: rate limit exceeded")
+                part = SimpleNamespace(inline_data=SimpleNamespace(data=fake_pcm))
+                cand = SimpleNamespace(content=SimpleNamespace(parts=[part]))
+                return SimpleNamespace(candidates=[cand])
+
+        out = synthesize_speech_gemini(
+            "تجربة إعادة المحاولة على Gemini.",
+            tmp_path / "gemini_429_ok.mp3",
+            voice="Charon",
+            client=SimpleNamespace(models=Flaky429Models()),
+            retry_base_delay=0.0,
+        )
+        assert out.exists() and out.stat().st_size > 0
+        assert len(attempts) == 2
+
+        # Part 2: AUTO mode sets cooldown after quota failure and skips Gemini until reset
+        gemini_calls: list[int] = []
+        edge_calls: list[int] = []
+
+        def fake_gemini_fail(*_args, **_kwargs):
+            gemini_calls.append(1)
+            raise RuntimeError("429 GenerateRequestsPerDay quota exceeded")
+
+        def fake_edge_ok(_text, output_mp3, **_kwargs):
+            edge_calls.append(1)
+            p = Path(output_mp3)
+            p.write_bytes(b"EDGE-AFTER-COOLDOWN")
+            return p
+
+        monkeypatch.setattr("src.tts._has_gemini_api_key", lambda: True)
+        monkeypatch.setattr("src.tts.synthesize_speech_gemini", fake_gemini_fail)
+        monkeypatch.setattr("src.tts.synthesize_speech_edge", fake_edge_ok)
+
+        p1 = synthesize_speech("أول جملة.", tmp_path / "cd1.mp3", voice="Charon", tts_engine=TTSEngine.AUTO)
+        p2 = synthesize_speech("تاني جملة.", tmp_path / "cd2.mp3", voice="Charon", tts_engine=TTSEngine.AUTO)
+        assert p1.read_bytes() == b"EDGE-AFTER-COOLDOWN"
+        assert p2.read_bytes() == b"EDGE-AFTER-COOLDOWN"
+        assert len(gemini_calls) == 1
+        assert len(edge_calls) == 2
+
+        reset_tts_runtime_state()
+        synthesize_speech("تالت جملة.", tmp_path / "cd3.mp3", voice="Charon", tts_engine=TTSEngine.AUTO)
+        assert len(gemini_calls) == 2
+    finally:
+        reset_tts_runtime_state()

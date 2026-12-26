@@ -133,7 +133,7 @@ def test_dependency_manager_runs_background_install_and_api_enforces_origin(tmp_
         # Rebranded v2.1 health endpoint
         health = client.get("/api/health").json()
         assert health["name"] == "Omar ElSultan dubber"
-        assert health["version"] == "2.1.0"
+        assert health["version"] == "2.1.1"
         assert health["all_deps_ready"] is False
 
         # Trigger auto-install and poll until complete

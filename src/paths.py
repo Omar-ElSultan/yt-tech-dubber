@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 
 APP_DISPLAY_NAME = "Omar ElSultan dubber"
 APP_SLUG = "omar-elsultan-dubber"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 APP_FOLDER_NAME = APP_DISPLAY_NAME
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 

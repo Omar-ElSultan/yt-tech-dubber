@@ -1,6 +1,6 @@
 ; Inno Setup 6 script for Omar ElSultan dubber v2.1
 #define MyAppName "Omar ElSultan dubber"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.1.1"
 #define MyAppPublisher "Omar ElSultan"
 #define MyAppExeName "Omar ElSultan dubber.exe"
 

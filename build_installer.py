@@ -18,7 +18,7 @@ from build_release import (
 )
 
 APP_NAME = "Omar ElSultan dubber"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 DIST_ROOT = REPO_ROOT / "dist"
 BUILD_ROOT = REPO_ROOT / "build"
 APP_DIST_DIR = DIST_ROOT / APP_NAME

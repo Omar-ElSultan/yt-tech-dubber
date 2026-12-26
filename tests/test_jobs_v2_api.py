@@ -145,9 +145,9 @@ def test_v2_job_manager_and_api_end_to_end_reuses_cache_and_cleans_tmp(tmp_path:
     app = create_live_app(sess_mgr, job_manager=job_mgr, output_dir=out_dir, probe_fn=_fake_probe)
 
     with TestClient(app) as client:
-        # Health reports v2.1.0
+        # Health reports v2.1.1
         health = client.get("/api/health").json()
-        assert health["version"] == "2.1.0"
+        assert health["version"] == "2.1.1"
         assert health["name"] == "Omar ElSultan dubber"
         assert health["ffmpeg_available"] is True
 
@@ -389,3 +389,92 @@ def test_unslop_ui_static_guards_for_studio_and_extension() -> None:
     assert 'dir="ltr"' in index_html
     assert "<bdi" in index_html
     assert "Live Synced Player" in index_html
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required")
+def test_job_retry_endpoint_resumes_from_cache_and_keys_reset_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import live_server as ls
+
+    out_dir = tmp_path / "retry_outputs"
+    fake_env = tmp_path / "isolated.env"
+    monkeypatch.setattr(ls, "get_env_file_path", lambda: fake_env)
+    monkeypatch.setattr("src.paths.get_env_file_path", lambda: fake_env)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    llm = _FakeLLM()
+    tts_calls: list[int] = []
+    merge_attempts = {"count": 0}
+
+    def _flaky_merge(
+        *,
+        source_video_path: Path,
+        dub_wav_path: Path,
+        output_path: Path,
+        **_kwargs: Any,
+    ) -> Path:
+        merge_attempts["count"] += 1
+        if merge_attempts["count"] == 1:
+            raise RuntimeError("Transient first failure")
+        output_path.write_bytes(b"FAKE-MERGED-MP4")
+        return output_path
+
+    sess_mgr = LiveSessionManager(
+        router_factory=lambda: LLMRouter({"gemini": llm}),
+        transcript_api_cls=_TimedFakeApi,
+        http_get_json=lambda _u, _t: {"title": "Retry Lab"},
+        communicator_factory=lambda text, voice, rate: _FakeWavEdge(text, voice, rate=rate, calls=tts_calls),
+        cache_root=out_dir / "_live_cache",
+        auto_fit_duration=False,
+    )
+    job_mgr = DownloadJobManager(
+        session_manager=sess_mgr,
+        download_fn=lambda url, *, quality_height, output_format, dest_dir, on_progress, cancel_event: _make_tiny_mp4(dest_dir / "source.mp4"),
+        merge_fn=_flaky_merge,
+        title_fn=lambda _vid: "Retry Lab",
+    )
+    app = create_live_app(sess_mgr, job_manager=job_mgr, output_dir=out_dir)
+
+    with TestClient(app) as client:
+        start = client.post(
+            "/api/jobs",
+            json={
+                "url": "https://youtu.be/dQw4w9WgXcQ",
+                "export_kind": "video_dubbed",
+                "output_format": "mp4",
+                "tts_engine": "edge",
+                "voice": "ar-EG-ShakirNeural",
+            },
+        )
+        assert start.status_code == 200
+        job_id = start.json()["job_id"]
+        failed = _wait_job(client, job_id)
+        assert failed["stage"] == JobStage.ERROR.value
+
+        llm_after_first = llm.calls
+        tts_after_first = len(tts_calls)
+        assert len(sess_mgr._sessions) == 1
+
+        # Retry resumes directly from cached dubbed segments
+        retry = client.post(f"/api/jobs/{job_id}/retry")
+        assert retry.status_code == 200
+        retried_id = retry.json()["job_id"]
+        assert retried_id != job_id
+        retried_done = _wait_job(client, retried_id)
+        assert retried_done["stage"] == JobStage.DONE.value
+        assert llm.calls == llm_after_first
+        assert len(tts_calls) == tts_after_first
+
+        # Unknown job retry -> 404
+        assert client.post("/api/jobs/nonexistent99/retry").status_code == 404
+
+        # Saving GEMINI_API_KEY closes stale sessions and returns default_voice='Charon'
+        key_resp = client.post(
+            "/api/system/keys",
+            json={"values": {"GEMINI_API_KEY": "test-dummy-value-12345"}},
+        )
+        assert key_resp.status_code == 200
+        key_data = key_resp.json()
+        assert key_data["default_voice"] == "Charon"
+        assert len(sess_mgr._sessions) == 0

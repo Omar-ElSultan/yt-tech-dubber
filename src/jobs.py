@@ -6,7 +6,7 @@ import shutil
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
@@ -33,7 +33,7 @@ from src.models import (
 )
 from src.realtime import LiveSessionManager
 from src.transcript import extract_video_id, fetch_video_title
-from src.tts import parse_speech_rate_pct, slugify_filename
+from src.tts import default_voice_for_env, parse_speech_rate_pct, slugify_filename
 
 LIBRARY_MEDIA_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".wav", ".opus", ".srt", ".txt"}
@@ -271,7 +271,16 @@ class DownloadJobManager:
         for idx in range(total):
             self._check_cancel(record)
             lookahead = 0 if record.cancel_event.is_set() else 2
-            dubbed = session.get_segment(idx, timeout=180.0, lookahead=lookahead)
+            try:
+                dubbed = session.get_segment(idx, timeout=180.0, lookahead=lookahead)
+            except Exception:
+                self._check_cancel(record)
+                # One outer retry in case a transient TTS/network drop occurred
+                for _ in range(10):
+                    if record.cancel_event.is_set():
+                        self._check_cancel(record)
+                    time.sleep(0.2)
+                dubbed = session.get_segment(idx, timeout=180.0, lookahead=lookahead)
             self._check_cancel(record)
             dubbed_segments.append(dubbed)
             frac = progress_start + span * ((idx + 1) / float(total))
@@ -492,6 +501,18 @@ class DownloadJobManager:
         with self._lock:
             records = sorted(self._jobs.values(), key=lambda r: r.created_at, reverse=True)
             return [r.to_dict() for r in records]
+
+    def retry_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            record = self._jobs.get(job_id)
+            if record is None:
+                return None
+            if record.stage not in (JobStage.ERROR, JobStage.CANCELLED, JobStage.DONE):
+                raise ValueError("المهمة قيد التنفيذ بالفعل.")
+            req = record.request
+        if not (req.voice or "").strip():
+            req = replace(req, voice=default_voice_for_env())
+        return self.start_job(req)
 
     def cancel_job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
