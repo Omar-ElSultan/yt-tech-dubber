@@ -3,7 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
+
+from src import paths
+
+
+@pytest.fixture(autouse=True)
+def _isolate_test_logs(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Redirect diagnostic log root into an isolated temp dir so pytest never pollutes repo logs/."""
+    logs_dir = tmp_path_factory.mktemp("ytd_test_logs")
+    monkeypatch.setattr(paths, "get_logs_dir", lambda: logs_dir)
+    return logs_dir
 
 
 @dataclass

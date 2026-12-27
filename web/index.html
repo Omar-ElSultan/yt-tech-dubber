@@ -502,8 +502,9 @@
           </dl>
           <div class="drawer-tool-actions">
             <button id="check-deps-btn" class="btn-outline" type="button">فحص وتثبيت الأدوات</button>
+            <button id="view-issues-btn" class="btn-outline" type="button">عرض سجل المشاكل <span id="issues-count-badge" class="issue-count-pill hidden">0</span></button>
             <button id="open-ext-folder-btn" class="btn-ghost" type="button">مجلد إضافة Chrome</button>
-            <button id="open-logs-folder-btn" class="btn-ghost" type="button">سجل المشاكل واللوجز</button>
+            <button id="open-logs-folder-btn" class="btn-ghost" type="button">فتح مجلد اللوجز</button>
           </div>
           <div id="deps-drawer-feedback" class="inline-feedback" role="status"></div>
         </div>
@@ -520,6 +521,29 @@
         </div>
       </div>
     </aside>
+    <div id="issues-modal-backdrop" class="issues-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="issues-modal-title">
+      <div class="issues-modal">
+        <div class="drawer-header">
+          <h2 id="issues-modal-title">سجل الأخطاء والمشاكل المتكررة</h2>
+          <button id="issues-modal-close-btn" class="btn-ghost" type="button" aria-label="إغلاق">إغلاق</button>
+        </div>
+        <div class="issues-modal-toolbar">
+          <div id="issues-stats-row" class="issues-stats-row">
+            <span class="issue-stat">الإجمالي: <strong id="issues-total-count">0</strong></span>
+            <span class="issue-stat">مشاكل فريدة: <strong id="issues-unique-count">0</strong></span>
+            <span class="issue-stat">الأكثر تكراراً: <strong id="issues-top-cat">—</strong></span>
+          </div>
+          <div class="issues-modal-actions">
+            <button id="issues-refresh-btn" class="btn-ghost" type="button">تحديث</button>
+            <button id="issues-copy-report-btn" class="btn-outline active" type="button">نسخ تقرير التحسين</button>
+            <button id="issues-save-report-btn" class="btn-outline" type="button">حفظ ملف Markdown</button>
+            <button id="issues-clear-btn" class="btn-ghost danger" type="button">مسح السجل</button>
+          </div>
+        </div>
+        <div id="issues-modal-feedback" class="inline-feedback" role="status"></div>
+        <div id="issues-modal-list" class="issues-modal-list"></div>
+      </div>
+    </div>
     <div id="app-toast" class="app-toast hidden" role="status" aria-live="polite"></div>
   </div>
 

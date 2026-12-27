@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from src.diagnostics import log_event, log_issue
+from src.diagnostics import log_event, log_issue, log_json
 from src.models import OutputFormat, VideoFormatOption, VideoProbeInfo
 from src.transcript import extract_video_id
 
@@ -365,10 +365,20 @@ def download_source_video(
         raise err
 
     elapsed = round(time.monotonic() - started_at, 2)
+    size_bytes = downloaded_path.stat().st_size
     log_event(
         "downloader",
         f"Finished download for {video_id}",
-        extra={"elapsed_s": elapsed, "size_bytes": downloaded_path.stat().st_size, "file": downloaded_path.name},
+        extra={"elapsed_s": elapsed, "size_bytes": size_bytes, "file": downloaded_path.name},
+    )
+    log_json(
+        "downloader",
+        "video_downloaded",
+        video_id=video_id,
+        height=quality_height,
+        format=output_format.value,
+        elapsed_s=elapsed,
+        size_bytes=size_bytes,
     )
     if on_progress is not None:
         on_progress(1.0, "اكتمل تحميل الفيديو الأصلي")
@@ -465,10 +475,19 @@ def download_audio_for_transcription(
         raise err
 
     elapsed = round(time.monotonic() - started_at, 2)
+    size_bytes = audio_path.stat().st_size
     log_event(
         "downloader",
         f"Finished audio-only download for transcription ({video_id})",
-        extra={"elapsed_s": elapsed, "size_bytes": audio_path.stat().st_size, "file": audio_path.name},
+        extra={"elapsed_s": elapsed, "size_bytes": size_bytes, "file": audio_path.name},
+    )
+    log_json(
+        "downloader",
+        "transcription_audio_downloaded",
+        video_id=video_id,
+        max_bitrate_kbps=kbps,
+        elapsed_s=elapsed,
+        size_bytes=size_bytes,
     )
     if on_progress is not None:
         on_progress(1.0, "اكتمل تحميل الصوت للتفريغ")

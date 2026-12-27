@@ -131,6 +131,16 @@ def get_events_log_path() -> Path:
     return get_logs_dir() / "events.jsonl"
 
 
+def get_issue_registry_path() -> Path:
+    """Return the deduplicated recurring-issues registry JSON path."""
+    return get_logs_dir() / "issue_registry.json"
+
+
+def get_improvement_report_path() -> Path:
+    """Return the exported sanitized Markdown improvement report path."""
+    return get_logs_dir() / "improvement_report.md"
+
+
 def configure_bundled_binaries() -> list[Path]:
     """Prepend managed and bundled bin/ directories to PATH and load the active .env file."""
     added: list[Path] = []

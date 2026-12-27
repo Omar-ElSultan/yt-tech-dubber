@@ -19,10 +19,11 @@ import webbrowser
 from pathlib import Path
 
 from src.dependencies import DependencyManager, detect_webview2, scan_dependencies
-from src.diagnostics import log_event, log_issue, redact_secrets
+from src.diagnostics import install_global_exception_hooks, log_event, log_issue, redact_secrets
 from src.paths import APP_DISPLAY_NAME, APP_SLUG, configure_bundled_binaries, get_log_file_path, get_logs_dir, is_frozen
 
 configure_bundled_binaries()
+install_global_exception_hooks()
 
 
 def _ensure_stdio_streams() -> None:

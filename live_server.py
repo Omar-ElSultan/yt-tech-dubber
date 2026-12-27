@@ -33,7 +33,7 @@ from src.app.live_api import build_live_router
 from src.app.settings_api import _load_persisted_output_dir, _persist_output_dir, build_settings_router
 from src.app.win_shell import _pick_folder_native, _win32_open_and_select
 from src.dependencies import DependencyManager
-from src.diagnostics import log_issue, redact_secrets
+from src.diagnostics import install_global_exception_hooks, log_issue, redact_secrets
 from src.downloader import probe_video_formats
 from src.gemini_gateway import GeminiGateway, UsageLedger
 from src.jobs import DownloadJobManager
@@ -77,6 +77,7 @@ def create_live_app(
 ) -> FastAPI:
     """Create the FastAPI v2.2 app for Omar ElSultan dubber Desktop Studio & Chrome Extension."""
     configure_bundled_binaries()
+    install_global_exception_hooks()
     requested_dir = Path(output_dir).resolve()
     use_persistence = requested_dir == DEFAULT_OUTPUT_DIR.resolve()
     initial_dir = _load_persisted_output_dir(requested_dir) if use_persistence else requested_dir

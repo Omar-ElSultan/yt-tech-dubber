@@ -1687,6 +1687,30 @@
       });
     }
 
+    if ($("view-issues-btn")) {
+      $("view-issues-btn").addEventListener("click", openIssuesModal);
+    }
+    if ($("issues-modal-close-btn")) {
+      $("issues-modal-close-btn").addEventListener("click", closeIssuesModal);
+    }
+    if ($("issues-modal-backdrop")) {
+      $("issues-modal-backdrop").addEventListener("click", (e) => {
+        if (e.target === $("issues-modal-backdrop")) closeIssuesModal();
+      });
+    }
+    if ($("issues-refresh-btn")) {
+      $("issues-refresh-btn").addEventListener("click", () => loadIssuesSummary({ refreshModal: true }));
+    }
+    if ($("issues-copy-report-btn")) {
+      $("issues-copy-report-btn").addEventListener("click", copyImprovementReport);
+    }
+    if ($("issues-save-report-btn")) {
+      $("issues-save-report-btn").addEventListener("click", saveImprovementReportFile);
+    }
+    if ($("issues-clear-btn")) {
+      $("issues-clear-btn").addEventListener("click", handleClearLogsClick);
+    }
+
     for (const id of ["style-select", "voice-select", "rate-select"]) {
       $(id).addEventListener("change", saveStoredSettings);
     }
@@ -1763,14 +1787,252 @@
     $("preview-close-btn").addEventListener("click", clearPreview);
 
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") setDrawerOpen(false);
+      if (e.key === "Escape") {
+        closeIssuesModal();
+        setDrawerOpen(false);
+      }
     });
   }
 
+  let _clientErrorCount = 0;
+  let _clearLogsConfirmArmed = false;
+  let _clearLogsConfirmTimer = null;
+
+  function reportClientErrorToBackend(source, message, stack, extra = {}) {
+    if (_clientErrorCount >= 10) return;
+    const text = String(message || "").trim();
+    if (!text || text.includes("/api/system/client-error")) return;
+    _clientErrorCount += 1;
+    try {
+      fetch("/api/system/client-error", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source: String(source || "window").slice(0, 64),
+          message: text.slice(0, 1000),
+          stack: String(stack || "").slice(0, 4000),
+          url: String(window.location && window.location.pathname ? window.location.pathname : "").slice(0, 500),
+          line: typeof extra.line === "number" ? extra.line : null,
+          col: typeof extra.col === "number" ? extra.col : null,
+        }),
+      }).catch(() => {});
+    } catch {
+      // Never recurse inside error handler
+    }
+  }
+
+  function installClientErrorCapture() {
+    window.addEventListener("error", (event) => {
+      const msg = event.message || (event.error && event.error.message) || "Unhandled frontend error";
+      const stack = event.error && event.error.stack ? event.error.stack : "";
+      reportClientErrorToBackend("error", msg, stack, { line: event.lineno, col: event.colno });
+    });
+    window.addEventListener("unhandledrejection", (event) => {
+      const reason = event.reason;
+      const msg = reason instanceof Error ? reason.message : String(reason || "Unhandled promise rejection");
+      const stack = reason instanceof Error ? (reason.stack || "") : "";
+      reportClientErrorToBackend("promise", msg, stack);
+    });
+  }
+
+  function setIssuesFeedback(kind, text) {
+    const el = $("issues-modal-feedback");
+    if (!el) return;
+    el.className = kind ? `inline-feedback ${kind}` : "inline-feedback";
+    el.textContent = text || "";
+  }
+
+  function renderIssuesList(summary) {
+    const badge = $("issues-count-badge");
+    const total = Number((summary && summary.total_occurrences) || 0);
+    const unique = Number((summary && summary.unique_issues) || 0);
+    if (badge) {
+      badge.textContent = String(total);
+      badge.classList.toggle("hidden", total === 0);
+    }
+    if ($("issues-total-count")) $("issues-total-count").textContent = String(total);
+    if ($("issues-unique-count")) $("issues-unique-count").textContent = String(unique);
+    if ($("issues-top-cat")) $("issues-top-cat").textContent = (summary && summary.top_category) || "—";
+
+    const listEl = $("issues-modal-list");
+    if (!listEl) return;
+    listEl.textContent = "";
+
+    const items = (summary && Array.isArray(summary.top_issues)) ? summary.top_issues : [];
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "issues-empty";
+      empty.textContent = "لا توجد أخطاء أو مشاكل مسجلة حتى الآن. ممتاز!";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const item of items) {
+      const card = document.createElement("article");
+      card.className = "issue-card";
+
+      const head = document.createElement("div");
+      head.className = "issue-card-head";
+
+      const freq = document.createElement("span");
+      freq.className = "issue-freq";
+      freq.textContent = `×${item.count || 1}`;
+      head.appendChild(freq);
+
+      const comp = document.createElement("span");
+      comp.className = "issue-tag";
+      comp.textContent = String(item.component || "unknown");
+      head.appendChild(comp);
+
+      const cat = document.createElement("span");
+      cat.className = "issue-tag";
+      cat.textContent = String(item.category || "unknown");
+      head.appendChild(cat);
+
+      const fp = document.createElement("span");
+      fp.className = "issue-tag";
+      fp.textContent = `#${item.fingerprint || ""}`;
+      head.appendChild(fp);
+
+      const timeEl = document.createElement("span");
+      timeEl.className = "issue-time";
+      timeEl.dir = "ltr";
+      timeEl.textContent = String(item.last_seen || "").replace("T", " ").slice(0, 19);
+      head.appendChild(timeEl);
+      card.appendChild(head);
+
+      const msg = document.createElement("div");
+      msg.className = "issue-msg";
+      msg.dir = "auto";
+      msg.textContent = String(item.sample_message || "");
+      card.appendChild(msg);
+
+      if (item.cause_ar) {
+        const cause = document.createElement("div");
+        cause.className = "issue-hint";
+        const lbl = document.createElement("strong");
+        lbl.textContent = "السبب المحتمل: ";
+        cause.appendChild(lbl);
+        cause.appendChild(document.createTextNode(String(item.cause_ar)));
+        card.appendChild(cause);
+      }
+
+      if (item.solution_ar) {
+        const sol = document.createElement("div");
+        sol.className = "issue-hint";
+        const lbl = document.createElement("strong");
+        lbl.textContent = "الحل المقترح: ";
+        sol.appendChild(lbl);
+        sol.appendChild(document.createTextNode(String(item.solution_ar)));
+        card.appendChild(sol);
+      }
+
+      if (item.sample_traceback_tail) {
+        const details = document.createElement("details");
+        details.className = "issue-tb";
+        const sum = document.createElement("summary");
+        sum.textContent = "التفاصيل التقنية (Traceback)";
+        const pre = document.createElement("pre");
+        pre.dir = "ltr";
+        pre.textContent = String(item.sample_traceback_tail);
+        details.appendChild(sum);
+        details.appendChild(pre);
+        card.appendChild(details);
+      }
+
+      listEl.appendChild(card);
+    }
+  }
+
+  async function loadIssuesSummary({ refreshModal = false } = {}) {
+    try {
+      const res = await fetch("/api/system/issues/summary");
+      if (!res.ok) return;
+      const summary = await res.json();
+      renderIssuesList(summary);
+      if (refreshModal) setIssuesFeedback("ok", "تم تحديث سجل المشاكل.");
+    } catch {
+      if (refreshModal) setIssuesFeedback("err", "تعذّر تحميل سجل المشاكل.");
+    }
+  }
+
+  function openIssuesModal() {
+    const backdrop = $("issues-modal-backdrop");
+    if (!backdrop) return;
+    backdrop.classList.remove("hidden");
+    setIssuesFeedback("", "");
+    loadIssuesSummary({ refreshModal: false });
+  }
+
+  function closeIssuesModal() {
+    const backdrop = $("issues-modal-backdrop");
+    if (!backdrop) return;
+    backdrop.classList.add("hidden");
+    _clearLogsConfirmArmed = false;
+    if ($("issues-clear-btn")) $("issues-clear-btn").textContent = "مسح السجل";
+  }
+
+  async function copyImprovementReport() {
+    try {
+      const res = await fetch("/api/system/issues/report");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(data.markdown || "");
+        setIssuesFeedback("ok", "تم نسخ تقرير التحسين (بدون أي مفاتيح سرية).");
+        showToast("ok", "تم نسخ تقرير التحسين.");
+      } else {
+        setIssuesFeedback("ok", "استخدم زر «حفظ ملف Markdown» لحفظ التقرير.");
+      }
+    } catch {
+      setIssuesFeedback("err", "تعذّر توليد أو نسخ تقرير التحسين.");
+    }
+  }
+
+  async function saveImprovementReportFile() {
+    try {
+      const res = await fetch("/api/system/issues/report", { method: "POST" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setIssuesFeedback("ok", `تم حفظ التقرير في: ${data.path}`);
+      showToast("ok", "تم حفظ ملف improvement_report.md في مجلد اللوجز.");
+    } catch {
+      setIssuesFeedback("err", "تعذّر حفظ ملف تقرير التحسين.");
+    }
+  }
+
+  async function handleClearLogsClick() {
+    const btn = $("issues-clear-btn");
+    if (!_clearLogsConfirmArmed) {
+      _clearLogsConfirmArmed = true;
+      if (btn) btn.textContent = "تأكيد المسح؟";
+      setIssuesFeedback("", "اضغط «تأكيد المسح؟» لمسح جميع السجلات الحالية وبدء دورة تتبع جديدة.");
+      clearTimeout(_clearLogsConfirmTimer);
+      _clearLogsConfirmTimer = setTimeout(() => {
+        _clearLogsConfirmArmed = false;
+        if (btn) btn.textContent = "مسح السجل";
+      }, 4500);
+      return;
+    }
+    _clearLogsConfirmArmed = false;
+    clearTimeout(_clearLogsConfirmTimer);
+    if (btn) btn.textContent = "مسح السجل";
+    try {
+      const res = await fetch("/api/system/logs/clear", { method: "POST" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await loadIssuesSummary({ refreshModal: false });
+      setIssuesFeedback("ok", "تم مسح السجل بنجاح. سيتم تسجيل أي أخطاء جديدة من الصفر.");
+    } catch {
+      setIssuesFeedback("err", "تعذّر مسح السجل.");
+    }
+  }
+
+  installClientErrorCapture();
   bindEvents();
   updateDownloadFormVisibility();
   prefillFromQuery();
   loadHealth();
+  loadIssuesSummary();
   checkDependencies({ autoInstall: true });
   loadJobs();
   loadLibrary();

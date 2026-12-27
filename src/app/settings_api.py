@@ -13,7 +13,15 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from src.app import ALLOWED_API_KEY_VARS, AppContext, STUDIO_CONFIG_FILENAME
-from src.diagnostics import log_event, read_recent_logs
+from src.diagnostics import (
+    build_improvement_report_markdown,
+    clear_logs,
+    get_issues_summary,
+    log_event,
+    log_issue,
+    read_recent_logs,
+    write_improvement_report,
+)
 from src.jobs import resolve_library_file
 from src.llm_router import RouterConfig
 from src.models import ProviderName
@@ -48,6 +56,16 @@ class RevealPayload(BaseModel):
 class SystemKeysPayload(BaseModel):
     values: dict[str, str] = Field(default_factory=dict)
     clear: list[str] = Field(default_factory=list)
+
+
+class ClientErrorPayload(BaseModel):
+    source: str = Field(default="window", max_length=64)
+    message: str = Field(..., min_length=1, max_length=1000)
+    stack: str = Field(default="", max_length=4000)
+    url: str = Field(default="", max_length=500)
+    line: int | None = None
+    col: int | None = None
+    context: dict[str, Any] = Field(default_factory=dict)
 
 
 def _mask_key_value(name: str, value: str) -> str:
@@ -238,6 +256,54 @@ def build_settings_router(ctx: AppContext) -> APIRouter:
     @router.get("/api/system/logs")
     async def get_system_logs(max_lines: int = Query(default=150, ge=10, le=500)) -> dict[str, Any]:
         return await asyncio.to_thread(read_recent_logs, max_lines=max_lines)
+
+    @router.get("/api/system/issues/summary")
+    async def get_system_issues_summary(
+        max_issues: int = Query(default=50, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(get_issues_summary, max_issues=max_issues)
+
+    @router.get("/api/system/issues/report")
+    async def get_system_issues_report(
+        max_issues: int = Query(default=30, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(build_improvement_report_markdown, max_issues=max_issues)
+
+    @router.post("/api/system/issues/report")
+    async def save_system_issues_report(
+        max_issues: int = Query(default=30, ge=1, le=100),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(write_improvement_report, max_issues=max_issues)
+
+    @router.post("/api/system/logs/clear")
+    async def clear_system_logs() -> dict[str, Any]:
+        return await asyncio.to_thread(clear_logs)
+
+    @router.post("/api/system/client-error")
+    async def report_client_error(payload: ClientErrorPayload) -> dict[str, Any]:
+        source = (payload.source or "window").strip() or "window"
+        ctx_data: dict[str, Any] = {
+            "source": source,
+            "url": payload.url[:300],
+        }
+        if payload.line is not None:
+            ctx_data["line"] = payload.line
+        if payload.col is not None:
+            ctx_data["col"] = payload.col
+        if payload.context:
+            for k, v in list(payload.context.items())[:10]:
+                ctx_data[str(k)[:40]] = str(v)[:200]
+        msg = payload.message.strip()
+        if payload.stack.strip():
+            stack_tail = "\n".join(payload.stack.strip().splitlines()[:6])
+            msg = f"{msg}\n{stack_tail}"
+        result = await asyncio.to_thread(
+            log_issue,
+            f"ui_{source}",
+            msg,
+            context=ctx_data,
+        )
+        return {"logged": True, "fingerprint": result.get("fingerprint"), "category": result.get("category")}
 
     @router.post("/api/system/open-logs-folder")
     async def open_logs_folder() -> dict[str, Any]:

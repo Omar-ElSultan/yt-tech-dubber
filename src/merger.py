@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from src.diagnostics import log_event, log_issue
+from src.diagnostics import log_event, log_issue, log_json
 from src.models import AudioMixMode, DubbedSegment, OutputFormat
 
 TIMELINE_SAMPLE_RATE = 24000
@@ -815,10 +815,21 @@ def merge_video_and_dub(
     )
     try:
         result = _run_ffmpeg_atomic(cmd, out, cancel_event=cancel_event)
+        elapsed = round(time.monotonic() - started_at, 2)
         log_event(
             "merger",
             f"Finished FFmpeg merge into {out.name}",
-            extra={"elapsed_s": round(time.monotonic() - started_at, 2), "video_mode": v_mode},
+            extra={"elapsed_s": elapsed, "video_mode": v_mode},
+        )
+        log_json(
+            "merger",
+            "merge_completed",
+            output_ext=out.suffix.lower(),
+            video_codec=video_codec,
+            video_mode=v_mode,
+            mix=effective_mode.value,
+            srt=embed_srt,
+            elapsed_s=elapsed,
         )
         return result
     except MergeError as exc:

@@ -14,12 +14,19 @@ import live_server
 from live_server import create_live_app
 from src import diagnostics
 from src.diagnostics import (
+    build_improvement_report_markdown,
+    classify_issue_category,
+    clear_logs,
     diagnose_error,
+    get_issues_summary,
+    install_global_exception_hooks,
+    issue_fingerprint,
     log_event,
     log_issue,
     log_json,
     read_recent_logs,
     redact_secrets,
+    write_improvement_report,
 )
 from src.export_job import ExportJobRunner, JobManifest, serialize_request
 from src.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
@@ -418,3 +425,175 @@ def test_live_server_module_split_contracts_and_line_budget() -> None:
     assert callable(settings_api.build_settings_router)
     assert callable(jobs_api.build_jobs_router)
     assert callable(live_api.build_live_router)
+
+
+def test_issue_registry_deduplicates_recurring_errors_and_builds_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs_dir = tmp_path / "logs"
+    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.paths.get_log_file_path", lambda: logs_dir / "app.log")
+    monkeypatch.setattr("src.paths.get_issues_log_path", lambda: logs_dir / "issues.log")
+    monkeypatch.setattr("src.paths.get_events_log_path", lambda: logs_dir / "events.jsonl")
+    monkeypatch.setattr("src.paths.get_issue_registry_path", lambda: logs_dir / "issue_registry.json")
+    monkeypatch.setattr("src.paths.get_improvement_report_path", lambda: logs_dir / "improvement_report.md")
+
+    cat = classify_issue_category("merger", "FFmpeg failed with exit code 1")
+    assert cat == "ffmpeg_media"
+    fp1 = issue_fingerprint("jobs", "ffmpeg_media", "Job 8efe659945a4 failed: exit 1")
+    fp2 = issue_fingerprint("jobs", "ffmpeg_media", "Job 1ab23b5a4497 failed: exit 1")
+    assert fp1 == fp2
+
+    r1 = log_issue(
+        "jobs",
+        "Job 8efe659945a4 failed: FFmpeg codec error with AIzaSyLeakSecret123456",
+        exc=RuntimeError("codec failed"),
+        context={"video_id": "abc123"},
+    )
+    r2 = log_issue(
+        "jobs",
+        "Job 1ab23b5a4497 failed: FFmpeg codec error with AIzaSyLeakSecret987654",
+        exc=RuntimeError("codec failed"),
+        context={"video_id": "xyz789"},
+    )
+    assert r1["fingerprint"] == r2["fingerprint"]
+    assert r1["category"] == "ffmpeg_media"
+
+    # Log a second distinct issue
+    log_issue("ui_error", "TypeError: Cannot read properties of undefined")
+
+    summary = get_issues_summary()
+    assert summary["total_occurrences"] == 3
+    assert summary["unique_issues"] == 2
+    assert summary["top_category"] == "ffmpeg_media"
+    assert summary["top_issues"][0]["count"] == 2
+    assert summary["top_issues"][0]["component"] == "jobs"
+    assert summary["by_component"]["jobs"] == 2
+    assert summary["by_component"]["ui_error"] == 1
+
+    # Confirm log_issue also emitted structured JSONL events
+    events = _read_jsonl(logs_dir / "events.jsonl")
+    issue_events = [e for e in events if e.get("event") == "issue"]
+    assert len(issue_events) == 3
+    assert "AIzaSyLeakSecret" not in json.dumps(issue_events)
+
+    # Confirm markdown report is redacted and complete
+    report = write_improvement_report()
+    md_path = Path(report["path"])
+    assert md_path.exists()
+    md = report["markdown"]
+    assert "Total Occurrences:** `3`" in md
+    assert "Unique Issues:** `2`" in md
+    assert "ffmpeg_media" in md
+    assert "AIzaSyLeakSecret123456" not in md
+    assert "AIzaSyLeakSecret987654" not in md
+
+    # Confirm clear_logs safely resets handlers & removes files
+    cleared = clear_logs()
+    assert cleared["cleared"] is True
+    assert get_issues_summary()["total_occurrences"] == 0
+    assert not (logs_dir / "issue_registry.json").exists()
+    assert not (logs_dir / "issues.log").exists()
+
+    # Writing again after clear must still work cleanly
+    log_issue("downloader", "Fresh error after clear")
+    assert get_issues_summary()["total_occurrences"] == 1
+
+
+def test_issues_and_client_error_endpoints_enforce_origin_and_persist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs_dir = tmp_path / "logs"
+    monkeypatch.setattr("live_server.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.paths.get_log_file_path", lambda: logs_dir / "app.log")
+    monkeypatch.setattr("src.paths.get_issues_log_path", lambda: logs_dir / "issues.log")
+    monkeypatch.setattr("src.paths.get_events_log_path", lambda: logs_dir / "events.jsonl")
+    monkeypatch.setattr("src.paths.get_issue_registry_path", lambda: logs_dir / "issue_registry.json")
+    monkeypatch.setattr("src.paths.get_improvement_report_path", lambda: logs_dir / "improvement_report.md")
+
+    app = create_live_app(output_dir=tmp_path / "out")
+    with TestClient(app) as client:
+        yt = {"Origin": "https://www.youtube.com"}
+        assert client.get("/api/system/issues/summary", headers=yt).status_code == 403
+        assert client.get("/api/system/issues/report", headers=yt).status_code == 403
+        assert client.post("/api/system/issues/report", headers=yt).status_code == 403
+        assert client.post("/api/system/logs/clear", headers=yt).status_code == 403
+        assert (
+            client.post(
+                "/api/system/client-error",
+                json={"source": "error", "message": "boom"},
+                headers=yt,
+            ).status_code
+            == 403
+        )
+
+        # Report a frontend runtime error with a fake secret
+        ce = client.post(
+            "/api/system/client-error",
+            json={
+                "source": "error",
+                "message": "Uncaught ReferenceError: foo is not defined AIzaSyFrontendLeak1234",
+                "stack": "ReferenceError: foo\n    at bar (/static/app.js:42:5)",
+                "url": "/",
+                "line": 42,
+                "col": 5,
+            },
+        )
+        assert ce.status_code == 200
+        assert ce.json()["logged"] is True
+        assert ce.json()["category"] == "ui_runtime"
+
+        summary = client.get("/api/system/issues/summary")
+        assert summary.status_code == 200
+        sdata = summary.json()
+        assert sdata["total_occurrences"] == 1
+        assert sdata["top_issues"][0]["component"] == "ui_error"
+        assert "AIzaSyFrontendLeak1234" not in json.dumps(sdata)
+
+        logs = client.get("/api/system/logs")
+        assert logs.status_code == 200
+        ldata = logs.json()
+        assert "events_log_path" in ldata
+        assert "issue_registry_path" in ldata
+        assert "summary" in ldata
+        assert ldata["summary"]["total_occurrences"] == 1
+
+        rep = client.post("/api/system/issues/report")
+        assert rep.status_code == 200
+        assert Path(rep.json()["path"]).exists()
+        assert "ui_error" in rep.json()["markdown"]
+        assert "AIzaSyFrontendLeak1234" not in rep.json()["markdown"]
+
+        clr = client.post("/api/system/logs/clear")
+        assert clr.status_code == 200
+        assert clr.json()["cleared"] is True
+        assert client.get("/api/system/issues/summary").json()["total_occurrences"] == 0
+
+
+def test_global_threading_exception_hook_logs_uncaught_thread_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs_dir = tmp_path / "logs"
+    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.paths.get_log_file_path", lambda: logs_dir / "app.log")
+    monkeypatch.setattr("src.paths.get_issues_log_path", lambda: logs_dir / "issues.log")
+    monkeypatch.setattr("src.paths.get_events_log_path", lambda: logs_dir / "events.jsonl")
+    monkeypatch.setattr("src.paths.get_issue_registry_path", lambda: logs_dir / "issue_registry.json")
+
+    install_global_exception_hooks()
+
+    def _boom() -> None:
+        raise ValueError("worker thread exploded")
+
+    t = threading.Thread(target=_boom, name="diag-test-worker")
+    t.start()
+    t.join(timeout=2.0)
+
+    summary = get_issues_summary()
+    assert summary["total_occurrences"] >= 1
+    assert any(
+        item["component"] == "thread:diag-test-worker"
+        and "worker thread exploded" in item["sample_message"]
+        for item in summary["top_issues"]
+    )
