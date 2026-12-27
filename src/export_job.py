@@ -45,6 +45,7 @@ from src.models import (
 )
 from src.prompts import build_audio_transcription_prompts
 from src.secrets_store import get_gemini_api_keys
+from src.schemas import JobManifestSchema, MANIFEST_SCHEMA_VERSION
 from src.segment_dubber import SegmentDubber, default_text_models, default_tts_models
 from src.segment_store import SegmentStore, atomic_write_text
 from src.transcript import (
@@ -70,7 +71,6 @@ EXPORT_WINDOW_PROFILE: dict[str, float | int] = {
     "max_chars": 2400,
 }
 
-MANIFEST_SCHEMA_VERSION = 1
 JOBS_DIR_NAME = "_jobs"
 TMP_DIR_NAME = "_tmp"
 
@@ -186,75 +186,35 @@ class JobManifest:
     schema_version: int = MANIFEST_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "job_id": self.job_id,
-            "request": dict(self.request),
-            "video_id": self.video_id,
-            "stage": self.stage,
-            "segments_total": int(self.segments_total),
-            "segments_done": sorted(int(i) for i in set(self.segments_done)),
-            "source_video_path": self.source_video_path,
-            "created_at": float(self.created_at),
-            "updated_at": float(self.updated_at),
-            "error": self.error,
-            "title": self.title,
-            "message": self.message,
-            "progress": float(self.progress),
-            "output_path": self.output_path,
-            "output_filename": self.output_filename,
-            "srt_path": self.srt_path,
-            "script_path": self.script_path,
-            "filesize_bytes": self.filesize_bytes,
-            "duration": self.duration,
-        }
+        return JobManifestSchema(
+            schema_version=self.schema_version,
+            job_id=self.job_id,
+            request=dict(self.request),
+            video_id=self.video_id,
+            stage=self.stage,
+            segments_total=int(self.segments_total),
+            segments_done=sorted(int(i) for i in set(self.segments_done)),
+            source_video_path=self.source_video_path,
+            created_at=float(self.created_at),
+            updated_at=float(self.updated_at),
+            error=self.error,
+            title=self.title,
+            message=self.message,
+            progress=float(self.progress),
+            output_path=self.output_path,
+            output_filename=self.output_filename,
+            srt_path=self.srt_path,
+            script_path=self.script_path,
+            filesize_bytes=self.filesize_bytes,
+            duration=self.duration,
+        ).model_dump()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> JobManifest:
         if not isinstance(data, dict):
             raise ValueError("Manifest payload must be a JSON object.")
-        job_id = str(data.get("job_id") or "").strip()
-        video_id = str(data.get("video_id") or "").strip()
-        req = data.get("request")
-        if not job_id or not video_id or not isinstance(req, dict) or not req.get("url"):
-            raise ValueError("Manifest missing required job_id, video_id, or request.url.")
-        raw_done = data.get("segments_done") or []
-        segments_done = sorted(int(i) for i in raw_done if isinstance(i, int))
-        now = time.time()
-        return cls(
-            job_id=job_id,
-            request=dict(req),
-            video_id=video_id,
-            stage=str(data.get("stage") or JobStage.QUEUED.value),
-            segments_total=max(0, int(data.get("segments_total") or 0)),
-            segments_done=segments_done,
-            source_video_path=(
-                str(data["source_video_path"]) if data.get("source_video_path") else None
-            ),
-            created_at=float(data.get("created_at") or now),
-            updated_at=float(data.get("updated_at") or now),
-            error=str(data["error"]) if data.get("error") is not None else None,
-            title=str(data.get("title") or ""),
-            message=str(data.get("message") or ""),
-            progress=float(data.get("progress") or 0.0),
-            output_path=str(data["output_path"]) if data.get("output_path") else None,
-            output_filename=(
-                str(data["output_filename"]) if data.get("output_filename") else None
-            ),
-            srt_path=str(data["srt_path"]) if data.get("srt_path") else None,
-            script_path=str(data["script_path"]) if data.get("script_path") else None,
-            filesize_bytes=(
-                int(data["filesize_bytes"])
-                if isinstance(data.get("filesize_bytes"), int)
-                else None
-            ),
-            duration=(
-                float(data["duration"])
-                if isinstance(data.get("duration"), (int, float))
-                else None
-            ),
-            schema_version=int(data.get("schema_version") or MANIFEST_SCHEMA_VERSION),
-        )
+        parsed = JobManifestSchema.model_validate(data)
+        return cls(**parsed.model_dump())
 
 
 def manifest_dir(output_dir: Path | str, job_id: str) -> Path:

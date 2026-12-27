@@ -7,29 +7,11 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
 
 from src.app import AppContext, _media_type_for
-from src.models import ArabicStyle, DEFAULT_SPEECH_RATE, ProviderName, TranscriptCue
+from src.models import ProviderName, TranscriptCue
+from src.schemas import CreateSessionPayload, CuePayload  # noqa: F401
 from src.transcript import TranscriptExtractionError
-
-
-class CuePayload(BaseModel):
-    text: str
-    start: float = Field(ge=0.0)
-    duration: float = Field(default=0.0, ge=0.0)
-
-
-class CreateSessionPayload(BaseModel):
-    url: str = Field(..., min_length=3)
-    provider: str | None = None
-    style: ArabicStyle = ArabicStyle.EGYPTIAN
-    tts_engine: str | None = None
-    voice: str = ""
-    rate: int | str = DEFAULT_SPEECH_RATE
-    start_time: float = Field(default=0.0, ge=0.0)
-    title: str | None = None
-    cues: list[CuePayload] | None = None
 
 
 def build_live_router(ctx: AppContext) -> APIRouter:

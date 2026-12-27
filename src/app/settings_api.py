@@ -10,9 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field
 
 from src.app import ALLOWED_API_KEY_VARS, AppContext, STUDIO_CONFIG_FILENAME
+from src.schemas import (
+    ClientErrorPayload,
+    HealthResponse,
+    RevealPayload,
+    SystemConfigPayload,
+    SystemKeysPayload,
+)
 from src.diagnostics import (
     build_improvement_report_markdown,
     clear_logs,
@@ -42,30 +48,6 @@ from src.secrets_store import (
 from src.tts import default_voice_for_env, list_voice_choices
 
 _SECRET_KEY_VARS = SECRET_ENV_VARS
-
-
-class SystemConfigPayload(BaseModel):
-    output_dir: str = Field(..., min_length=1)
-
-
-class RevealPayload(BaseModel):
-    filename: str | None = None
-    open_folder: bool = False
-
-
-class SystemKeysPayload(BaseModel):
-    values: dict[str, str] = Field(default_factory=dict)
-    clear: list[str] = Field(default_factory=list)
-
-
-class ClientErrorPayload(BaseModel):
-    source: str = Field(default="window", max_length=64)
-    message: str = Field(..., min_length=1, max_length=1000)
-    stack: str = Field(default="", max_length=4000)
-    url: str = Field(default="", max_length=500)
-    line: int | None = None
-    col: int | None = None
-    context: dict[str, Any] = Field(default_factory=dict)
 
 
 def _mask_key_value(name: str, value: str) -> str:
@@ -140,7 +122,7 @@ def build_settings_router(ctx: AppContext) -> APIRouter:
     """Build the FastAPI APIRouter for health, config, keys, deps, logs, and reveal actions."""
     router = APIRouter()
 
-    @router.get("/api/health")
+    @router.get("/api/health", response_model=HealthResponse)
     async def health() -> dict[str, Any]:
         cfg = RouterConfig.from_env()
         configured = [p.value for p in cfg.configured_providers()]

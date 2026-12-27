@@ -54,12 +54,64 @@ class FakeGeminiClient:
         self.uploaded_files: list[dict[str, Any]] = []
         self.polled_files: list[str] = []
         self.deleted_files: list[str] = []
+        self.batch_jobs: dict[str, dict[str, Any]] = {}
+        self.cancelled_batches: list[str] = []
+        self._batch_counter = 0
+        self._batch_states: deque[str] = deque()
+        self._batch_inlined_responses: list[Any] = []
+        self._batch_error: str | None = None
         self.models = SimpleNamespace(generate_content=self._generate_content)
         self.files = SimpleNamespace(
             upload=self._upload_file,
             get=self._get_file,
             delete=self._delete_file,
         )
+        self.batches = SimpleNamespace(
+            create=self._create_batch,
+            get=self._get_batch,
+            cancel=self._cancel_batch,
+        )
+
+    def configure_batch(
+        self,
+        *,
+        states: Iterable[str] = ("JOB_STATE_SUCCEEDED",),
+        inlined_responses: Iterable[Any] = (),
+        error: str | None = None,
+    ) -> None:
+        """Configure deterministic Batch API state progression and responses for tests."""
+        self._batch_states = deque(states)
+        self._batch_inlined_responses = list(inlined_responses)
+        self._batch_error = error
+
+    def _create_batch(self, *, model: str, src: Any, config: Any = None) -> Any:
+        self._batch_counter += 1
+        name = f"batches/fake-{self._batch_counter}"
+        initial_state = self._batch_states.popleft() if self._batch_states else "JOB_STATE_PENDING"
+        self.batch_jobs[name] = {"model": model, "src": list(src), "config": config}
+        dest = SimpleNamespace(inlined_responses=self._batch_inlined_responses)
+        return SimpleNamespace(
+            name=name,
+            state=SimpleNamespace(name=initial_state),
+            dest=dest,
+            error=self._batch_error,
+        )
+
+    def _get_batch(self, *, name: str, config: Any = None) -> Any:
+        _ = config
+        state = self._batch_states.popleft() if self._batch_states else "JOB_STATE_SUCCEEDED"
+        dest = SimpleNamespace(inlined_responses=self._batch_inlined_responses)
+        return SimpleNamespace(
+            name=name,
+            state=SimpleNamespace(name=state),
+            dest=dest,
+            error=self._batch_error,
+        )
+
+    def _cancel_batch(self, *, name: str, config: Any = None) -> Any:
+        _ = config
+        self.cancelled_batches.append(name)
+        return SimpleNamespace(name=name, state=SimpleNamespace(name="JOB_STATE_CANCELLED"))
 
     def _upload_file(self, *, file: Any, config: Any = None) -> Any:
         if self._upload_error is not None:
