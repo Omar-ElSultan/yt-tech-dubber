@@ -8,8 +8,8 @@ import time
 from pathlib import Path
 from typing import Sequence
 
-from src.jobs import DownloadJobManager
-from src.models import (
+from src.pipeline.jobs import DownloadJobManager
+from src.domain.models import (
     AUDIO_OUTPUT_FORMATS,
     ArabicStyle,
     DEFAULT_SPEECH_RATE,
@@ -20,7 +20,7 @@ from src.models import (
     ProviderName,
     VOICE_PRESETS,
 )
-from src.tts import default_voice_for_env, format_speech_rate
+from src.providers.tts import default_voice_for_env, format_speech_rate
 
 _FORMAT_CHOICES: tuple[str, ...] = (
     OutputFormat.MP3.value,

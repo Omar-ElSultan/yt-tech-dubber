@@ -11,31 +11,31 @@ from typing import Any
 
 import pytest
 
-from src.downloader import (
+from src.media.downloader import (
     DownloadCancelledError,
     DownloadError,
     download_audio_for_transcription,
 )
-from src.export_job import (
+from src.pipeline.export_job import (
     ExportJobRunner,
     JobManifest,
     manifest_dir,
     serialize_request,
 )
-from src.gemini_gateway import (
+from src.providers.gemini_gateway import (
     GatewayExhaustedError,
     GeminiGateway,
     RetryPolicy,
     UsageLedger,
 )
-from src.jobs import DownloadJobManager
-from src.models import (
+from src.pipeline.jobs import DownloadJobManager
+from src.domain.models import (
     DownloadMergeRequest,
     ExportKind,
     JobStage,
     OutputFormat,
 )
-from src.transcript import (
+from src.media.transcript import (
     NoCaptionsError,
     TranscriptExtractionError,
     build_transcription_response_schema,

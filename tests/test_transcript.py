@@ -1,10 +1,10 @@
-"""Tests at the public transcript cue extraction seam (src/transcript.py)."""
+"""Tests at the public transcript cue extraction seam (src/media/transcript.py)."""
 
 from __future__ import annotations
 
 import pytest
 
-from src.transcript import (
+from src.media.transcript import (
     extract_video_id,
     fetch_transcript_cues,
     fetch_video_title,

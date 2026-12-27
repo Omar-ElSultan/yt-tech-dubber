@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src import paths
+from src.infra import paths
 
 
 @pytest.fixture(autouse=True)

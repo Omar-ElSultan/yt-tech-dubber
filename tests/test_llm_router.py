@@ -1,4 +1,4 @@
-"""Tests for the Google AI Studio-only LLM router and multi-key rotation (src/llm_router.py)."""
+"""Tests for the Google AI Studio-only LLM router and multi-key rotation (src/providers/llm_router.py)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from google.genai import errors as genai_errors
 
-from src.llm_router import (
+from src.providers.llm_router import (
     AllProvidersFailedError,
     DEFAULT_GEMINI_MODEL,
     GeminiProvider,
@@ -16,7 +16,7 @@ from src.llm_router import (
     ProviderRateLimitError,
     RouterConfig,
 )
-from src.models import ProviderName
+from src.domain.models import ProviderName
 from tests.conftest import FakeProvider
 
 

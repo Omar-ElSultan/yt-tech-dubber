@@ -12,14 +12,14 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from src.app import ALLOWED_API_KEY_VARS, AppContext, STUDIO_CONFIG_FILENAME
-from src.schemas import (
+from src.domain.schemas import (
     ClientErrorPayload,
     HealthResponse,
     RevealPayload,
     SystemConfigPayload,
     SystemKeysPayload,
 )
-from src.diagnostics import (
+from src.infra.diagnostics import (
     build_improvement_report_markdown,
     clear_logs,
     get_issues_summary,
@@ -28,16 +28,16 @@ from src.diagnostics import (
     read_recent_logs,
     write_improvement_report,
 )
-from src.jobs import resolve_library_file
-from src.llm_router import RouterConfig
-from src.models import ProviderName
-from src.paths import (
+from src.pipeline.jobs import resolve_library_file
+from src.providers.llm_router import RouterConfig
+from src.domain.models import ProviderName
+from src.infra.paths import (
     APP_DISPLAY_NAME,
     APP_SLUG,
     APP_VERSION,
     get_chrome_extension_dir,
 )
-from src.secrets_store import (
+from src.infra.secrets_store import (
     SECRET_ENV_VARS,
     encryption_backend_name,
     get_gemini_api_keys,
@@ -45,7 +45,7 @@ from src.secrets_store import (
     read_env_encryption_map,
     update_encrypted_env_file,
 )
-from src.tts import default_voice_for_env, list_voice_choices
+from src.providers.tts import default_voice_for_env, list_voice_choices
 
 _SECRET_KEY_VARS = SECRET_ENV_VARS
 

@@ -10,10 +10,10 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
 from src.app import AppContext, _media_type_for
-from src.downloader import DownloadError
-from src.jobs import delete_library_file, list_library_files, resolve_library_file
-from src.models import DownloadMergeRequest, ProviderName
-from src.schemas import (
+from src.media.downloader import DownloadError
+from src.pipeline.jobs import delete_library_file, list_library_files, resolve_library_file
+from src.domain.models import DownloadMergeRequest, ProviderName
+from src.domain.schemas import (
     DownloadMergeJobPayload,
     JobListResponse,
     JobResponse,
@@ -21,8 +21,8 @@ from src.schemas import (
     ProbeResponse,
     QuotaPreflightResponse,
 )
-from src.transcript import TranscriptExtractionError
-from src.tts import default_voice_for_env
+from src.media.transcript import TranscriptExtractionError
+from src.providers.tts import default_voice_for_env
 
 
 def build_jobs_router(ctx: AppContext) -> APIRouter:

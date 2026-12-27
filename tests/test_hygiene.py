@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from live_server import create_live_app
-from src.export_job import (
+from src.pipeline.export_job import (
     JOBS_DIR_NAME,
     TMP_DIR_NAME,
     JobManifest,
@@ -21,14 +21,14 @@ from src.export_job import (
     manifest_dir,
     serialize_request,
 )
-from src.jobs import (
+from src.pipeline.jobs import (
     DownloadJobManager,
     HygieneSweepReport,
     _JobRecord,
     sweep_stale_artifacts,
 )
-from src.llm_router import LLMProvider, LLMRouter
-from src.models import (
+from src.providers.llm_router import LLMProvider, LLMRouter
+from src.domain.models import (
     ArabicStyle,
     DownloadMergeRequest,
     ExportKind,
@@ -36,14 +36,14 @@ from src.models import (
     OutputFormat,
     TimedSegment,
 )
-from src.realtime import LiveSessionManager
-from src.segment_store import (
+from src.pipeline.realtime import LiveSessionManager
+from src.pipeline.segment_store import (
     DEFAULT_CACHE_MAX_GB,
     SegmentStore,
     evict_cache,
     get_cache_max_bytes,
 )
-from src.tts import format_speech_rate
+from src.providers.tts import format_speech_rate
 from tests.conftest import FakeGeminiTTSClient
 
 
@@ -127,7 +127,7 @@ def _write_manifest(
 
 
 # ---------------------------------------------------------------------------
-# 1. LRU cache eviction (src/segment_store.py)
+# 1. LRU cache eviction (src/pipeline/segment_store.py)
 # ---------------------------------------------------------------------------
 
 
@@ -240,7 +240,7 @@ def test_segment_store_load_refreshes_dir_mtime_for_lru(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. LiveSessionManager last_access & idle reaper (src/realtime.py)
+# 2. LiveSessionManager last_access & idle reaper (src/pipeline/realtime.py)
 # ---------------------------------------------------------------------------
 
 
@@ -415,7 +415,7 @@ def test_download_job_manager_is_session_referenced_only_for_running_jobs(
 
 
 # ---------------------------------------------------------------------------
-# 3. Startup hygiene sweeps & FastAPI lifespan (src/jobs.py + live_server.py)
+# 3. Startup hygiene sweeps & FastAPI lifespan (src/pipeline/jobs.py + live_server.py)
 # ---------------------------------------------------------------------------
 
 

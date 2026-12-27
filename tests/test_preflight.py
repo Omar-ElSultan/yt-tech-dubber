@@ -13,20 +13,20 @@ import pytest
 from fastapi.testclient import TestClient
 
 from live_server import create_live_app
-from src.gemini_gateway import ErrorKind, GeminiGateway, RetryPolicy, UsageLedger, key_fingerprint
-from src.jobs import DownloadJobManager, QuotaPreflight, get_tts_daily_limit
-from src.llm_router import LLMProvider, LLMRouter
-from src.models import (
+from src.providers.gemini_gateway import ErrorKind, GeminiGateway, RetryPolicy, UsageLedger, key_fingerprint
+from src.pipeline.jobs import DownloadJobManager, QuotaPreflight, get_tts_daily_limit
+from src.providers.llm_router import LLMProvider, LLMRouter
+from src.domain.models import (
     ArabicStyle,
     DownloadMergeRequest,
     ExportKind,
     JobStage,
     OutputFormat,
 )
-from src.realtime import LiveSessionManager, WINDOW_PROFILES
-from src.segment_store import SegmentStore
-from src.transcript import TranscriptExtractionError, group_cues_into_segments
-from src.tts import DEFAULT_GEMINI_TTS_MODEL, GEMINI_TTS_FALLBACK_MODELS, format_speech_rate
+from src.pipeline.realtime import LiveSessionManager, WINDOW_PROFILES
+from src.pipeline.segment_store import SegmentStore
+from src.media.transcript import TranscriptExtractionError, group_cues_into_segments
+from src.providers.tts import DEFAULT_GEMINI_TTS_MODEL, GEMINI_TTS_FALLBACK_MODELS, format_speech_rate
 from tests.fakes import FakeGeminiClient
 
 
@@ -160,7 +160,7 @@ def test_preflight_cached_segments_reduce_needed_requests_and_skip_corrupt_or_in
     video_id = "dQw4w9WgXcQ"
 
     # Build exact export segments and populate cache for segments 0 and 1
-    from src.models import TranscriptCue
+    from src.domain.models import TranscriptCue
 
     raw_cues = [
         TranscriptCue(text=c.text, start=c.start, duration=c.duration)
@@ -413,7 +413,7 @@ def test_preflight_api_returns_422_on_transcript_extraction_error(
     def _boom_fetch(video_id: str, api_cls: Any = None) -> list[Any]:
         raise TranscriptExtractionError("No English captions available.")
 
-    monkeypatch.setattr("src.jobs.fetch_transcript_cues", _boom_fetch)
+    monkeypatch.setattr("src.pipeline.jobs.fetch_transcript_cues", _boom_fetch)
     job_mgr, sess_mgr, gw, _llm, _client = _build_env(
         tmp_path, transcript_api=_NoCaptionsTranscriptApi
     )
@@ -457,7 +457,7 @@ def test_preflight_ignores_corrupt_cached_segment(
     job_mgr, sess_mgr, _gw, _llm, _client = _build_env(tmp_path, num_segments=2)
     video_id = "dQw4w9WgXcQ"
 
-    from src.models import TranscriptCue
+    from src.domain.models import TranscriptCue
 
     raw_cues = [
         TranscriptCue(text=c.text, start=c.start, duration=c.duration)

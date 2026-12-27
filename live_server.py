@@ -32,13 +32,13 @@ from src.app.jobs_api import build_jobs_router
 from src.app.live_api import build_live_router
 from src.app.settings_api import _load_persisted_output_dir, _persist_output_dir, build_settings_router
 from src.app.win_shell import _pick_folder_native, _win32_open_and_select
-from src.dependencies import DependencyManager
-from src.diagnostics import install_global_exception_hooks, log_issue, redact_secrets
-from src.downloader import probe_video_formats
-from src.gemini_gateway import GeminiGateway, UsageLedger
-from src.jobs import DownloadJobManager
-from src.models import VideoProbeInfo
-from src.paths import (
+from src.infra.dependencies import DependencyManager
+from src.infra.diagnostics import install_global_exception_hooks, log_issue, redact_secrets
+from src.media.downloader import probe_video_formats
+from src.providers.gemini_gateway import GeminiGateway, UsageLedger
+from src.pipeline.jobs import DownloadJobManager
+from src.domain.models import VideoProbeInfo
+from src.infra.paths import (
     APP_DISPLAY_NAME,
     APP_VERSION,
     configure_bundled_binaries,
@@ -47,8 +47,8 @@ from src.paths import (
     get_logs_dir,
     get_web_dir,
 )
-from src.realtime import LiveSessionManager
-from src.secrets_store import get_gemini_api_keys
+from src.pipeline.realtime import LiveSessionManager
+from src.infra.secrets_store import get_gemini_api_keys
 
 DEFAULT_LIVE_HOST = "127.0.0.1"
 DEFAULT_LIVE_PORT = 8765

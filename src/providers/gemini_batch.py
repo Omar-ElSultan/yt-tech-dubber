@@ -8,8 +8,8 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Generic, Sequence, TypeVar
 
-from src.diagnostics import log_event, log_json, redact_secrets
-from src.gemini_gateway import GeminiGateway, classify_error
+from src.infra.diagnostics import log_event, log_json, redact_secrets
+from src.providers.gemini_gateway import GeminiGateway, classify_error
 
 T = TypeVar("T")
 

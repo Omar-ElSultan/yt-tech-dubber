@@ -7,8 +7,8 @@ import subprocess
 import wave
 from pathlib import Path
 
-from src.merger import MergeError
-from src.segment_store import atomic_write_bytes, encode_pcm_wav_bytes
+from src.media.merger import MergeError
+from src.pipeline.segment_store import atomic_write_bytes, encode_pcm_wav_bytes
 
 _PCM_SAMPLE_WIDTH = 2
 _PCM_CHANNELS = 1

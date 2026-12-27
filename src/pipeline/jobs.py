@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
-from src.diagnostics import log_event
-from src.downloader import download_audio_for_transcription, download_source_video
-from src.export_job import (
+from src.infra.diagnostics import log_event
+from src.media.downloader import download_audio_for_transcription, download_source_video
+from src.pipeline.export_job import (
     EXPORT_WINDOW_PROFILE,
     ExportCancelledError,
     ExportJobRunner,
@@ -32,9 +32,9 @@ from src.export_job import (
     scan_manifests,
     serialize_request,
 )
-from src.gemini_gateway import GeminiGateway, UsageLedger
-from src.llm_router import LLMRouter
-from src.merger import (
+from src.providers.gemini_gateway import GeminiGateway, UsageLedger
+from src.providers.llm_router import LLMRouter
+from src.media.merger import (
     AlignReport,
     build_aligned_dub_track,
     export_dubbed_audio,
@@ -42,7 +42,7 @@ from src.merger import (
     probe_media_streams,
     remux_video_container,
 )
-from src.models import (
+from src.domain.models import (
     AUDIO_OUTPUT_FORMATS,
     ArabicStyle,
     AudioMixMode,
@@ -53,17 +53,17 @@ from src.models import (
     TranscriptCue,
     VIDEO_OUTPUT_FORMATS,
 )
-from src.realtime import DEFAULT_LIVE_CACHE_DIR, LiveSessionManager
-from src.secrets_store import get_gemini_api_keys
-from src.segment_store import SegmentStore, evict_cache
-from src.transcript import (
+from src.pipeline.realtime import DEFAULT_LIVE_CACHE_DIR, LiveSessionManager
+from src.infra.secrets_store import get_gemini_api_keys
+from src.pipeline.segment_store import SegmentStore, evict_cache
+from src.media.transcript import (
     NoCaptionsError,
     extract_video_id,
     fetch_transcript_cues,
     fetch_video_title,
     group_cues_into_segments,
 )
-from src.tts import (
+from src.providers.tts import (
     DEFAULT_GEMINI_TTS_MODEL,
     GEMINI_TTS_FALLBACK_MODELS,
     default_voice_for_env,

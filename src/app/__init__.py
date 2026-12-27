@@ -8,12 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from src.dependencies import DependencyManager
-from src.diagnostics import log_event, log_issue
-from src.gemini_gateway import GeminiGateway
-from src.jobs import DownloadJobManager, sweep_stale_artifacts
-from src.models import VideoProbeInfo
-from src.realtime import LiveSessionManager
+from src.infra.dependencies import DependencyManager
+from src.infra.diagnostics import log_event, log_issue
+from src.providers.gemini_gateway import GeminiGateway
+from src.pipeline.jobs import DownloadJobManager, sweep_stale_artifacts
+from src.domain.models import VideoProbeInfo
+from src.pipeline.realtime import LiveSessionManager
 
 STUDIO_CONFIG_FILENAME = "_studio_config.json"
 

@@ -14,18 +14,18 @@ import numpy as np
 import pytest
 
 import live_server
-import src.segment_store as segment_store_mod
-from src.llm_router import LLMProvider, LLMRouter
-from src.merger import MergeError, TIMELINE_SAMPLE_RATE, _decode_segment_pcm
-from src.models import TimedSegment, TranscriptCue
-from src.realtime import LiveSessionManager
-from src.segment_store import (
+import src.pipeline.segment_store as segment_store_mod
+from src.providers.llm_router import LLMProvider, LLMRouter
+from src.media.merger import MergeError, TIMELINE_SAMPLE_RATE, _decode_segment_pcm
+from src.domain.models import TimedSegment, TranscriptCue
+from src.pipeline.realtime import LiveSessionManager
+from src.pipeline.segment_store import (
     SEGMENT_SCHEMA_VERSION,
     SegmentStore,
     atomic_write_bytes,
     atomic_write_text,
 )
-from src.tts import GEMINI_PCM_SAMPLE_RATE, synthesize_speech_gemini
+from src.providers.tts import GEMINI_PCM_SAMPLE_RATE, synthesize_speech_gemini
 from tests.conftest import FakeGeminiTTSClient
 
 

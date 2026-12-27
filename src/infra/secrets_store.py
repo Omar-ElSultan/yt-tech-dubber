@@ -132,7 +132,7 @@ def _dpapi_decrypt(cipher_bytes: bytes) -> bytes:
 
 
 def _default_key_dir() -> Path:
-    from src.paths import get_user_data_dir
+    from src.infra.paths import get_user_data_dir
 
     return get_user_data_dir()
 
@@ -247,7 +247,7 @@ def decrypt_secret(stored_value: str, *, key_dir: Path | None = None) -> str:
 def _resolve_env_path(env_path: Path | None = None) -> Path:
     if env_path is not None:
         return Path(env_path)
-    from src.paths import get_env_file_path
+    from src.infra.paths import get_env_file_path
 
     return get_env_file_path()
 
@@ -381,7 +381,7 @@ def load_app_env(
             if report_key not in _REPORTED_CORRUPT_KEYS:
                 _REPORTED_CORRUPT_KEYS.add(report_key)
                 try:
-                    from src.diagnostics import log_issue
+                    from src.infra.diagnostics import log_issue
 
                     log_issue(
                         "secrets",
@@ -408,7 +408,7 @@ def load_app_env(
                 key_dir=effective_key_dir,
             )
             try:
-                from src.diagnostics import log_event
+                from src.infra.diagnostics import log_event
 
                 log_event(
                     "secrets",

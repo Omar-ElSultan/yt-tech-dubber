@@ -15,9 +15,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from live_server import create_live_app
-from src.jobs import DownloadJobManager, resolve_library_file
-from src.llm_router import LLMProvider, LLMRouter
-from src.models import (
+from src.pipeline.jobs import DownloadJobManager, resolve_library_file
+from src.providers.llm_router import LLMProvider, LLMRouter
+from src.domain.models import (
     AudioMixMode,
     DownloadMergeRequest,
     ExportKind,
@@ -26,7 +26,7 @@ from src.models import (
     VideoFormatOption,
     VideoProbeInfo,
 )
-from src.realtime import LiveSessionManager
+from src.pipeline.realtime import LiveSessionManager
 from tests.conftest import FakeGeminiTTSClient
 
 
@@ -400,7 +400,7 @@ def test_job_retry_endpoint_resumes_from_cache_and_keys_reset_sessions(
     out_dir = tmp_path / "retry_outputs"
     fake_env = tmp_path / "isolated.env"
     monkeypatch.setattr(ls, "get_env_file_path", lambda: fake_env)
-    monkeypatch.setattr("src.paths.get_env_file_path", lambda: fake_env)
+    monkeypatch.setattr("src.infra.paths.get_env_file_path", lambda: fake_env)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY_2", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY_3", raising=False)

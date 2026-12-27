@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from src.downloader import (
+from src.media.downloader import (
     DownloadCancelledError,
     DownloadError,
     _build_format_sort,
@@ -17,7 +17,7 @@ from src.downloader import (
     download_source_video,
     probe_video_formats,
 )
-from src.models import OutputFormat
+from src.domain.models import OutputFormat
 
 
 class _FakeYDL:

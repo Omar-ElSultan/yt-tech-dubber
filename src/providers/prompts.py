@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.models import ArabicStyle
+from src.domain.models import ArabicStyle
 
 _SHARED_RULES = """You are an expert bilingual technical podcast writer and Arabic tech dubbing scriptwriter.
 Transform the provided English technical YouTube transcript into a natural spoken Arabic Dubbing Script.

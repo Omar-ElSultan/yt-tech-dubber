@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from src import paths as _paths
+from src.infra import paths as _paths
 
 FFMPEG_MIRRORS: tuple[str, ...] = (
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",

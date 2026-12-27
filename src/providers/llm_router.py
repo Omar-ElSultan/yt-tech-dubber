@@ -7,15 +7,15 @@ import threading
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Protocol
 
-from src.diagnostics import log_event, log_issue
-from src.gemini_gateway import (
+from src.infra.diagnostics import log_event, log_issue
+from src.providers.gemini_gateway import (
     GatewayExhaustedError,
     GeminiGateway,
     RetryPolicy,
     UsageLedger,
 )
-from src.models import ProviderFailure, ProviderName, TranslationResult
-from src.secrets_store import get_gemini_api_keys
+from src.domain.models import ProviderFailure, ProviderName, TranslationResult
+from src.infra.secrets_store import get_gemini_api_keys
 
 PROVIDER_PRIORITY: tuple[ProviderName, ...] = (ProviderName.GEMINI,)
 

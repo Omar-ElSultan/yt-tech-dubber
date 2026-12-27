@@ -12,8 +12,8 @@ from fastapi.testclient import TestClient
 
 import live_server
 from live_server import create_live_app
-from src import diagnostics
-from src.diagnostics import (
+from src.infra import diagnostics
+from src.infra.diagnostics import (
     build_improvement_report_markdown,
     classify_issue_category,
     clear_logs,
@@ -28,9 +28,9 @@ from src.diagnostics import (
     redact_secrets,
     write_improvement_report,
 )
-from src.export_job import ExportJobRunner, JobManifest, serialize_request
-from src.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
-from src.models import (
+from src.pipeline.export_job import ExportJobRunner, JobManifest, serialize_request
+from src.providers.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
+from src.domain.models import (
     ArabicStyle,
     DownloadMergeRequest,
     ExportKind,
@@ -122,9 +122,9 @@ def test_log_event_and_log_issue_write_redacted_arabic_journal(tmp_path: Path) -
 def test_system_logs_endpoints_enforce_local_origin(tmp_path: Path, monkeypatch) -> None:
     logs_dir = tmp_path / "logs"
     monkeypatch.setattr("live_server.get_logs_dir", lambda: logs_dir)
-    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
-    monkeypatch.setattr("src.paths.get_log_file_path", lambda: logs_dir / "app.log")
-    monkeypatch.setattr("src.paths.get_issues_log_path", lambda: logs_dir / "issues.log")
+    monkeypatch.setattr("src.infra.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.infra.paths.get_log_file_path", lambda: logs_dir / "app.log")
+    monkeypatch.setattr("src.infra.paths.get_issues_log_path", lambda: logs_dir / "issues.log")
 
     log_issue("server", "test issue limit: 10 gemini-2.5-flash-tts")
 
@@ -161,7 +161,7 @@ def test_log_json_writes_redacted_jsonl_and_rotates(
     assert diagnostics._EVENTS_LOG_BACKUP_COUNT == 3
 
     logs_dir = tmp_path / "logs"
-    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.infra.paths.get_logs_dir", lambda: logs_dir)
     monkeypatch.setattr(diagnostics, "_MAX_EVENTS_LOG_BYTES", 512)
 
     rec = log_json(
@@ -209,7 +209,7 @@ def test_gemini_gateway_emits_structured_jsonl_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     logs_dir = tmp_path / "logs"
-    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.infra.paths.get_logs_dir", lambda: logs_dir)
 
     now = [100.0]
 
@@ -258,7 +258,7 @@ def test_export_job_emits_structured_stage_transition_jsonl(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     logs_dir = tmp_path / "logs"
-    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.infra.paths.get_logs_dir", lambda: logs_dir)
 
     pcm = b"\x00\x00" * 24000
     gw = GeminiGateway(
@@ -332,7 +332,7 @@ def test_export_job_emits_paused_quota_jsonl_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     logs_dir = tmp_path / "logs"
-    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.infra.paths.get_logs_dir", lambda: logs_dir)
 
     quota_err = _FakeAPIError(
         "429 RESOURCE_EXHAUSTED GenerateRequestsPerDayPerProjectPerModel limit: 10",
@@ -431,12 +431,12 @@ def test_issue_registry_deduplicates_recurring_errors_and_builds_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     logs_dir = tmp_path / "logs"
-    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
-    monkeypatch.setattr("src.paths.get_log_file_path", lambda: logs_dir / "app.log")
-    monkeypatch.setattr("src.paths.get_issues_log_path", lambda: logs_dir / "issues.log")
-    monkeypatch.setattr("src.paths.get_events_log_path", lambda: logs_dir / "events.jsonl")
-    monkeypatch.setattr("src.paths.get_issue_registry_path", lambda: logs_dir / "issue_registry.json")
-    monkeypatch.setattr("src.paths.get_improvement_report_path", lambda: logs_dir / "improvement_report.md")
+    monkeypatch.setattr("src.infra.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.infra.paths.get_log_file_path", lambda: logs_dir / "app.log")
+    monkeypatch.setattr("src.infra.paths.get_issues_log_path", lambda: logs_dir / "issues.log")
+    monkeypatch.setattr("src.infra.paths.get_events_log_path", lambda: logs_dir / "events.jsonl")
+    monkeypatch.setattr("src.infra.paths.get_issue_registry_path", lambda: logs_dir / "issue_registry.json")
+    monkeypatch.setattr("src.infra.paths.get_improvement_report_path", lambda: logs_dir / "improvement_report.md")
 
     cat = classify_issue_category("merger", "FFmpeg failed with exit code 1")
     assert cat == "ffmpeg_media"
@@ -505,12 +505,12 @@ def test_issues_and_client_error_endpoints_enforce_origin_and_persist(
 ) -> None:
     logs_dir = tmp_path / "logs"
     monkeypatch.setattr("live_server.get_logs_dir", lambda: logs_dir)
-    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
-    monkeypatch.setattr("src.paths.get_log_file_path", lambda: logs_dir / "app.log")
-    monkeypatch.setattr("src.paths.get_issues_log_path", lambda: logs_dir / "issues.log")
-    monkeypatch.setattr("src.paths.get_events_log_path", lambda: logs_dir / "events.jsonl")
-    monkeypatch.setattr("src.paths.get_issue_registry_path", lambda: logs_dir / "issue_registry.json")
-    monkeypatch.setattr("src.paths.get_improvement_report_path", lambda: logs_dir / "improvement_report.md")
+    monkeypatch.setattr("src.infra.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.infra.paths.get_log_file_path", lambda: logs_dir / "app.log")
+    monkeypatch.setattr("src.infra.paths.get_issues_log_path", lambda: logs_dir / "issues.log")
+    monkeypatch.setattr("src.infra.paths.get_events_log_path", lambda: logs_dir / "events.jsonl")
+    monkeypatch.setattr("src.infra.paths.get_issue_registry_path", lambda: logs_dir / "issue_registry.json")
+    monkeypatch.setattr("src.infra.paths.get_improvement_report_path", lambda: logs_dir / "improvement_report.md")
 
     app = create_live_app(output_dir=tmp_path / "out")
     with TestClient(app) as client:
@@ -575,11 +575,11 @@ def test_global_threading_exception_hook_logs_uncaught_thread_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     logs_dir = tmp_path / "logs"
-    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
-    monkeypatch.setattr("src.paths.get_log_file_path", lambda: logs_dir / "app.log")
-    monkeypatch.setattr("src.paths.get_issues_log_path", lambda: logs_dir / "issues.log")
-    monkeypatch.setattr("src.paths.get_events_log_path", lambda: logs_dir / "events.jsonl")
-    monkeypatch.setattr("src.paths.get_issue_registry_path", lambda: logs_dir / "issue_registry.json")
+    monkeypatch.setattr("src.infra.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr("src.infra.paths.get_log_file_path", lambda: logs_dir / "app.log")
+    monkeypatch.setattr("src.infra.paths.get_issues_log_path", lambda: logs_dir / "issues.log")
+    monkeypatch.setattr("src.infra.paths.get_events_log_path", lambda: logs_dir / "events.jsonl")
+    monkeypatch.setattr("src.infra.paths.get_issue_registry_path", lambda: logs_dir / "issue_registry.json")
 
     install_global_exception_hooks()
 

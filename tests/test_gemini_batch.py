@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.gemini_batch import BatchJobError, GeminiBatchRunner, is_batch_api_enabled
-from src.gemini_gateway import GeminiGateway, UsageLedger
+from src.providers.gemini_batch import BatchJobError, GeminiBatchRunner, is_batch_api_enabled
+from src.providers.gemini_gateway import GeminiGateway, UsageLedger
 from tests.fakes import FakeGeminiClient, make_audio_response, make_text_response
 
 

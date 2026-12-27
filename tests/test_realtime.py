@@ -12,12 +12,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from live_server import create_live_app
-from src.llm_router import LLMProvider, LLMRouter, ProviderRateLimitError
-from src.models import ArabicStyle, ProviderName, SegmentStatus, TranscriptCue
-from src.prompts import build_live_segment_prompts
-from src.realtime import LiveSessionManager
-from src.transcript import fetch_transcript_cues, group_cues_into_segments
-from src.tts import fit_audio_to_window, probe_audio_duration, reset_tts_runtime_state
+from src.providers.llm_router import LLMProvider, LLMRouter, ProviderRateLimitError
+from src.domain.models import ArabicStyle, ProviderName, SegmentStatus, TranscriptCue
+from src.providers.prompts import build_live_segment_prompts
+from src.pipeline.realtime import LiveSessionManager
+from src.media.transcript import fetch_transcript_cues, group_cues_into_segments
+from src.providers.tts import fit_audio_to_window, probe_audio_duration, reset_tts_runtime_state
 from tests.conftest import FakeGeminiTTSClient
 
 

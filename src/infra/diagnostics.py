@@ -18,7 +18,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-from src import paths as _paths
+from src.infra import paths as _paths
 
 _MAX_APP_LOG_BYTES = 5 * 1024 * 1024
 _APP_LOG_BACKUP_COUNT = 3

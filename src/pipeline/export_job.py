@@ -12,15 +12,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from src.diagnostics import log_event, log_issue, log_json
-from src.downloader import (
+from src.infra.diagnostics import log_event, log_issue, log_json
+from src.media.downloader import (
     DownloadCancelledError,
     download_audio_for_transcription,
     download_source_video,
 )
-from src.gemini_gateway import GatewayExhaustedError, GeminiGateway, UsageLedger
-from src.llm_router import AllProvidersFailedError, LLMRouter, ProviderRateLimitError
-from src.merger import (
+from src.providers.gemini_gateway import GatewayExhaustedError, GeminiGateway, UsageLedger
+from src.providers.llm_router import AllProvidersFailedError, LLMRouter, ProviderRateLimitError
+from src.media.merger import (
     AlignReport,
     MergeCancelledError,
     build_aligned_dub_track,
@@ -30,7 +30,7 @@ from src.merger import (
     probe_media_streams,
     remux_video_container,
 )
-from src.models import (
+from src.domain.models import (
     ArabicStyle,
     AudioMixMode,
     DownloadMergeRequest,
@@ -43,12 +43,12 @@ from src.models import (
     TimedSegment,
     TranscriptCue,
 )
-from src.prompts import build_audio_transcription_prompts
-from src.secrets_store import get_gemini_api_keys
-from src.schemas import JobManifestSchema, MANIFEST_SCHEMA_VERSION
-from src.segment_dubber import SegmentDubber, default_text_models, default_tts_models
-from src.segment_store import SegmentStore, atomic_write_text
-from src.transcript import (
+from src.providers.prompts import build_audio_transcription_prompts
+from src.infra.secrets_store import get_gemini_api_keys
+from src.domain.schemas import JobManifestSchema, MANIFEST_SCHEMA_VERSION
+from src.pipeline.segment_dubber import SegmentDubber, default_text_models, default_tts_models
+from src.pipeline.segment_store import SegmentStore, atomic_write_text
+from src.media.transcript import (
     NoCaptionsError,
     build_transcription_response_schema,
     extract_video_id,
@@ -57,7 +57,7 @@ from src.transcript import (
     group_cues_into_segments,
     parse_transcription_cues_json,
 )
-from src.tts import (
+from src.providers.tts import (
     _format_arabic_wait,
     default_voice_for_env,
     format_speech_rate,

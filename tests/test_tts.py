@@ -1,4 +1,4 @@
-"""Tests for Google AI Studio Gemini Native TTS synthesis and multi-key rotation (src/tts.py)."""
+"""Tests for Google AI Studio Gemini Native TTS synthesis and multi-key rotation (src/providers/tts.py)."""
 
 from __future__ import annotations
 
@@ -7,13 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.models import (
+from src.domain.models import (
     DEFAULT_GEMINI_VOICE_ID,
     DEFAULT_VOICE_ID,
     GEMINI_VOICE_PRESETS,
     VOICE_PRESETS,
 )
-from src.tts import (
+from src.providers.tts import (
     format_speech_rate,
     reset_tts_runtime_state,
     resolve_voice,

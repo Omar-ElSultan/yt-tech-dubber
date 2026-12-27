@@ -14,16 +14,16 @@ from fastapi.testclient import TestClient
 
 from cli import main as cli_main
 from live_server import create_live_app
-from src.export_job import (
+from src.pipeline.export_job import (
     ExportJobRunner,
     JobManifest,
     manifest_path,
     save_manifest,
     serialize_request,
 )
-from src.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
-from src.jobs import DownloadJobManager
-from src.models import (
+from src.providers.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
+from src.pipeline.jobs import DownloadJobManager
+from src.domain.models import (
     ArabicStyle,
     DownloadMergeRequest,
     ExportKind,
@@ -31,8 +31,8 @@ from src.models import (
     OutputFormat,
     TimedSegment,
 )
-from src.segment_dubber import SegmentDubber
-from src.segment_store import SegmentStore
+from src.pipeline.segment_dubber import SegmentDubber
+from src.pipeline.segment_store import SegmentStore
 from tests.fakes import FakeGeminiClient
 
 
@@ -67,7 +67,7 @@ def _pcm_bytes(duration_s: float = 0.5, sample_rate: int = 24000) -> bytes:
 
 def _fake_build_track(segs: Any, dur: float, out_wav: Path, cancel_event: Any = None) -> Path:
     if cancel_event is not None and cancel_event.is_set():
-        from src.merger import MergeCancelledError
+        from src.media.merger import MergeCancelledError
 
         raise MergeCancelledError("Cancelled in align")
     out_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -84,7 +84,7 @@ def _fake_merge(
     **_kwargs: Any,
 ) -> Path:
     if cancel_event is not None and cancel_event.is_set():
-        from src.merger import MergeCancelledError
+        from src.media.merger import MergeCancelledError
 
         raise MergeCancelledError("Cancelled in mux")
     assert source_video_path.exists()
@@ -101,7 +101,7 @@ def _fake_export_audio(
     cancel_event: Any = None,
 ) -> Path:
     if cancel_event is not None and cancel_event.is_set():
-        from src.merger import MergeCancelledError
+        from src.media.merger import MergeCancelledError
 
         raise MergeCancelledError("Cancelled in audio mux")
     assert dub_wav_path.exists()
@@ -520,7 +520,7 @@ def test_cancel_during_each_stage_cleans_tmp_and_marks_cancelled(
         if cancel_stage == "download":
             stage_entered.set()
             cancel_event.wait(timeout=5.0)
-            from src.downloader import DownloadCancelledError
+            from src.media.downloader import DownloadCancelledError
 
             raise DownloadCancelledError("Cancelled during download")
         src = dest_dir / "source.mp4"
@@ -547,7 +547,7 @@ def test_cancel_during_each_stage_cleans_tmp_and_marks_cancelled(
             stage_entered.set()
             assert cancel_event is not None
             cancel_event.wait(timeout=5.0)
-            from src.merger import MergeCancelledError
+            from src.media.merger import MergeCancelledError
 
             raise MergeCancelledError("Cancelled during align")
         return out_wav
@@ -564,7 +564,7 @@ def test_cancel_during_each_stage_cleans_tmp_and_marks_cancelled(
             stage_entered.set()
             assert cancel_event is not None
             cancel_event.wait(timeout=5.0)
-            from src.merger import MergeCancelledError
+            from src.media.merger import MergeCancelledError
 
             raise MergeCancelledError("Cancelled during mux")
         output_path.write_bytes(b"MERGED")

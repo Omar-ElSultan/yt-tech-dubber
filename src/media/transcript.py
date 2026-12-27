@@ -9,7 +9,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import Request, urlopen
 
-from src.models import TimedSegment, TranscriptCue
+from src.domain.models import TimedSegment, TranscriptCue
 
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _YOUTUBE_HOSTS = {

@@ -8,9 +8,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from src.diagnostics import log_event, log_issue, log_json
-from src.models import OutputFormat, VideoFormatOption, VideoProbeInfo
-from src.transcript import extract_video_id
+from src.infra.diagnostics import log_event, log_issue, log_json
+from src.domain.models import OutputFormat, VideoFormatOption, VideoProbeInfo
+from src.media.transcript import extract_video_id
 
 _QUALITY_LABELS: dict[int, str] = {
     2160: "2160p (4K)",

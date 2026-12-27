@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable
 
-from src.diagnostics import log_issue
+from src.infra.diagnostics import log_issue
 
 _WIN32_SHELL_LOCK = threading.Lock()
 _WIN32_OLE32: Any = None

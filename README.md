@@ -75,12 +75,12 @@ flowchart TB
     end
 
     subgraph Core["AI Gateway, Media Engine & Storage"]
-        Gateway["GeminiGateway + UsageLedger<br/>src/gemini_gateway.py<br/>(retries, multi-key rotation, Files API)"]
-        Transcript["Transcript & Caption-less Fallback<br/>src/transcript.py + src/downloader.py"]
-        TextTTS["Prompts, Sanitizer, Router & TTS<br/>src/prompts.py, sanitizer.py, llm_router.py, tts.py"]
-        AudioMux["Audio Sync & Muxing<br/>src/audio.py + src/merger.py (FFmpeg / EBU R128)"]
-        Store["SegmentStore v2 (Lossless WAV)<br/>src/segment_store.py (atomic writes + LRU eviction)"]
-        Vault["Secrets & Telemetry<br/>src/secrets_store.py (DPAPI/Fernet)<br/>src/diagnostics.py (JSONL + redaction)"]
+        Gateway["GeminiGateway + UsageLedger<br/>src/providers/gemini_gateway.py<br/>(retries, multi-key rotation, Files API)"]
+        Transcript["Transcript & Caption-less Fallback<br/>src/media/transcript.py + src/media/downloader.py"]
+        TextTTS["Prompts, Sanitizer, Router & TTS<br/>src/providers/prompts.py, sanitizer.py, llm_router.py, tts.py"]
+        AudioMux["Audio Sync & Muxing<br/>src/media/audio.py + src/media/merger.py (FFmpeg / EBU R128)"]
+        Store["SegmentStore v2 (Lossless WAV)<br/>src/pipeline/segment_store.py (atomic writes + LRU eviction)"]
+        Vault["Secrets & Telemetry<br/>src/infra/secrets_store.py (DPAPI/Fernet)<br/>src/infra/diagnostics.py (JSONL + issue registry)"]
     end
 
     Desktop --> WebUI
@@ -110,7 +110,7 @@ flowchart TB
 
 ### Export Pipeline State Machine
 
-`ExportJobRunner` (`src/export_job.py`) persists every state transition atomically to `<output_dir>/_jobs/<job_id>/manifest.json` under a dedicated lock so a crash, restart, or daily quota pause never discards completed work:
+`ExportJobRunner` (`src/pipeline/export_job.py`) persists every state transition atomically to `<output_dir>/_jobs/<job_id>/manifest.json` under a dedicated lock so a crash, restart, or daily quota pause never discards completed work:
 
 ```mermaid
 flowchart LR
@@ -131,27 +131,30 @@ flowchart LR
 | | `live_server.py` | Thin FastAPI application factory (232 lines), lifespan startup hygiene sweep, CORS/origin guard, static UI mount. |
 | | `cli.py` | Terminal exporter wrapping `DownloadJobManager` for audio (`mp3`, `m4a`, `wav`, `opus`) and video (`mp4`, `mkv`, `webm`). |
 | | `build_installer.py` | PyInstaller + Inno Setup 6 release pipeline with secret-leak verification and custom app icon generation. |
+| **Domain** | `src/domain/models.py` | Core dataclasses and enums (`ArabicStyle`, `ProviderName`, `TranscriptCue`, `TimedSegment`, `DubbedSegment`, `JobStage`, `DownloadMergeRequest`). |
+| | `src/domain/schemas.py` | Unified Pydantic v2 API request/response schemas and validated `JobManifestSchema` (OpenAPI contracts). |
 | **HTTP Routers** | `src/app/__init__.py` | Shared `AppContext`, origin/MIME helpers, and `run_startup_hygiene_sweep`. |
-| | `src/app/settings_api.py` | `/api/health`, config persistence, DPAPI/Fernet key management, dependency auto-install, and logs inspection. |
+| | `src/app/settings_api.py` | `/api/health`, config persistence, DPAPI/Fernet key management, dependency auto-install, issue registry viewer, improvement reports, and logs inspection. |
 | | `src/app/live_api.py` | Live session lifecycle, prefetch windowing, segment metadata, and lossless/encoded segment audio streaming. |
 | | `src/app/jobs_api.py` | Video probing, `QuotaPreflight`, background export jobs, retry/cancel, and local Media Library management. |
 | | `src/app/win_shell.py` | Safe Windows Explorer reveal (`SHOpenFolderAndSelectItems`) and native folder picker helpers. |
-| **AI Provider** | `src/gemini_gateway.py` | Single Google AI Studio boundary: error classification (`AUTH`, `DAILY_QUOTA`, `RATE_LIMIT`, `TRANSIENT`, `BAD_REQUEST`, `EMPTY`), full-jitter exponential backoff, per-key cooldowns & multi-key rotation, Files API upload/poll/cleanup, and Pacific-day `UsageLedger`. |
-| | `src/llm_router.py` | Text translation facade with multi-model fallback (`gemini-3.5-flash-lite` -> `gemini-2.5-flash` -> `gemini-2.5-flash-lite`). |
-| | `src/tts.py` | Gemini Native TTS facade (`gemini-2.5-flash-preview-tts` -> `gemini-3.8-flash-tts`), 24 kHz PCM synthesis, and chunking. |
-| | `src/prompts.py` & `src/sanitizer.py` | Bilingual technical dubbing prompts (including `target_chars` shortening retry & caption-less audio transcription prompts) and deterministic Markdown/URL/symbol scrubbing. |
-| **Orchestration** | `src/export_job.py` | Idempotent `ExportJobRunner`, atomic `JobManifest`, caption-less `cues.json` persistence, and `PAUSED_QUOTA` resumability. |
-| | `src/segment_dubber.py` | Stateless per-segment translate -> sanitize -> TTS -> single-pass tempo fit unit shared by live and export paths. |
-| | `src/jobs.py` | Thin `DownloadJobManager`, `QuotaPreflight` estimator, `sweep_stale_artifacts`, and Media Library file helpers. |
-| | `src/realtime.py` | `LiveSessionManager` with rolling prefetch worker pool and background idle session reaper (600s idle / 60s interval, active-job protected). |
-| **Media Engine** | `src/transcript.py` | YouTube transcript extraction, `NoCaptionsError` detection, Gemini transcription schema builder, and strict JSON cue validation. |
-| | `src/downloader.py` | `yt-dlp` format probing, multi-quality video download, and lightweight `<=64 kbps` Opus audio download for caption-less fallback. |
-| | `src/audio.py` | FFmpeg `atempo` chain builder, single-pass PCM tempo fitting (`fit_pcm_to_window`), and strict FFprobe duration checks. |
-| | `src/merger.py` | Non-overlapping push timeline aligner (`AlignReport`), drift truncation + 150ms fade-out, EBU R128 `loudnorm`, `.srt` writer, and FFmpeg muxer. |
-| **Storage & Ops** | `src/segment_store.py` | Schema v2 atomic lossless 24 kHz mono WAV cache (`atomic_write_bytes`, `atomic_write_text`) and LRU `evict_cache`. |
-| | `src/secrets_store.py` | Windows DPAPI / Fernet encryption at rest for `.env` keys, masking, and legacy plaintext migration. |
-| | `src/diagnostics.py` | Rotating human-readable logs (`app.log`, `issues.log`), rotating structured JSONL telemetry (`events.jsonl`, 5 MB x 3), and recursive secret redaction. |
-| | `src/dependencies.py` & `src/paths.py` | Frozen-safe path discovery and automatic `FFmpeg`, `FFprobe`, and `Edge WebView2` detection/installation. |
+| **Providers** | `src/providers/gemini_gateway.py` | Single Google AI Studio boundary: error classification (`AUTH`, `DAILY_QUOTA`, `RATE_LIMIT`, `TRANSIENT`, `BAD_REQUEST`, `EMPTY`), full-jitter exponential backoff, per-key cooldowns & multi-key rotation, Files API upload/poll/cleanup, and Pacific-day `UsageLedger`. |
+| | `src/providers/gemini_batch.py` | Opt-in paid-tier Google AI Studio Batch API runner (`GEMINI_USE_BATCH_API=true`) for async bulk text/TTS jobs. |
+| | `src/providers/llm_router.py` | Text translation facade with multi-model fallback (`gemini-3.5-flash-lite` -> `gemini-2.5-flash` -> `gemini-2.5-flash-lite`). |
+| | `src/providers/tts.py` | Gemini Native TTS facade (`gemini-2.5-flash-preview-tts` -> `gemini-3.8-flash-tts`), 24 kHz PCM synthesis, and chunking. |
+| | `src/providers/prompts.py` & `sanitizer.py` | Bilingual technical dubbing prompts (including `target_chars` shortening retry & caption-less audio transcription prompts) and deterministic Markdown/URL/symbol scrubbing. |
+| **Pipeline** | `src/pipeline/export_job.py` | Idempotent `ExportJobRunner`, atomic `JobManifest`, caption-less `cues.json` persistence, and `PAUSED_QUOTA` resumability. |
+| | `src/pipeline/segment_dubber.py` | Stateless per-segment translate -> sanitize -> TTS -> single-pass tempo fit unit shared by live and export paths. |
+| | `src/pipeline/jobs.py` | Thin `DownloadJobManager`, `QuotaPreflight` estimator, `sweep_stale_artifacts`, and Media Library file helpers. |
+| | `src/pipeline/realtime.py` | `LiveSessionManager` with rolling prefetch worker pool and background idle session reaper (600s idle / 60s interval, active-job protected). |
+| | `src/pipeline/segment_store.py` | Schema v2 atomic lossless 24 kHz mono WAV cache (`atomic_write_bytes`, `atomic_write_text`) and LRU `evict_cache`. |
+| **Media Engine** | `src/media/transcript.py` | YouTube transcript extraction, `NoCaptionsError` detection, Gemini transcription schema builder, and strict JSON cue validation. |
+| | `src/media/downloader.py` | `yt-dlp` format probing, multi-quality video download, and lightweight `<=64 kbps` Opus audio download for caption-less fallback. |
+| | `src/media/audio.py` | FFmpeg `atempo` chain builder, single-pass PCM tempo fitting (`fit_pcm_to_window`), and strict FFprobe duration checks. |
+| | `src/media/merger.py` | Non-overlapping push timeline aligner (`AlignReport`), drift truncation + 150ms fade-out, EBU R128 `loudnorm`, `.srt` writer, and FFmpeg muxer. |
+| **Infra** | `src/infra/secrets_store.py` | Windows DPAPI / Fernet encryption at rest for `.env` keys, masking, and legacy plaintext migration. |
+| | `src/infra/diagnostics.py` | Rotating logs (`app.log`, `issues.log`), rotating structured JSONL telemetry (`events.jsonl`, 5 MB x 3), deduplicated `issue_registry.json`, Markdown improvement reports, global exception hooks, and recursive secret redaction. |
+| | `src/infra/dependencies.py` & `paths.py` | Frozen-safe path discovery and automatic `FFmpeg`, `FFprobe`, and `Edge WebView2` detection/installation. |
 
 ### HTTP API & Security Boundary
 
@@ -162,7 +165,7 @@ All server routes bind to `127.0.0.1:8765` by default. Cross-origin requests fro
 | **Live** (`live_api.py`) | Local + YouTube / Extension CORS | `POST /api/sessions`, `GET /api/sessions/{id}/status`, `POST /api/sessions/{id}/prefetch`, `GET /api/sessions/{id}/segments/{i}`, `GET /api/sessions/{id}/segments/{i}/audio` |
 | **Probe** (`jobs_api.py`) | Local + YouTube / Extension CORS | `POST /api/probe` |
 | **Jobs & Library** (`jobs_api.py`) | **Localhost-only (`403` cross-origin)** | `POST /api/jobs/preflight`, `POST /api/jobs`, `GET /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/retry`, `POST /api/jobs/{id}/cancel`, `GET /api/library`, `GET/DELETE /api/library/file/{filename}` |
-| **System & Settings** (`settings_api.py`) | **Localhost-only (`403` cross-origin)** | `GET /api/health`, `GET/POST /api/system/config`, `GET/POST /api/system/keys`, `GET /api/system/logs`, `GET /api/system/dependencies`, `POST /api/system/dependencies/install\|cancel`, `POST /api/system/pick-folder\|open-logs-folder\|open-extension-folder\|reveal` |
+| **System & Settings** (`settings_api.py`) | **Localhost-only (`403` cross-origin)** | `GET /api/health`, `GET/POST /api/system/config`, `GET/POST /api/system/keys`, `GET /api/system/logs`, `POST /api/system/logs/clear`, `GET /api/system/issues/summary`, `GET/POST /api/system/issues/report`, `POST /api/system/client-error`, `GET /api/system/dependencies`, `POST /api/system/dependencies/install\|cancel`, `POST /api/system/pick-folder\|open-logs-folder\|open-extension-folder\|reveal` |
 
 ---
 
@@ -258,6 +261,7 @@ winget install --id JRSoftware.InnoSetup --scope user
 | --- | --- | --- |
 | `GEMINI_API_KEY` | *(required)* | Primary Google AI Studio API key. Stored encrypted (`enc:dpapi:` or `enc:fernet:`) when saved through Studio Settings. |
 | `GEMINI_API_KEY_2`, `GEMINI_API_KEY_3` | *(optional)* | Additional Google AI Studio keys from separate projects for automatic multi-key rotation on 429 / daily quota limits. |
+| `GEMINI_USE_BATCH_API` | `false` | Opt-in paid-tier Batch API mode via `src/providers/gemini_batch.py` (`GeminiBatchRunner`) for async bulk text/TTS jobs. |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Primary text translation & caption-less transcription model (falls back to `gemini-2.5-flash`, `gemini-2.5-flash-lite`). |
 | `GEMINI_TTS_MODEL` | `gemini-2.5-flash-preview-tts` | Primary Gemini Native TTS model (falls back to `gemini-3.8-flash-tts`). |
 | `GEMINI_TTS_DAILY_LIMIT` | *(auto per model)* | Optional integer override for the daily per-key TTS request budget used by `QuotaPreflight`. |

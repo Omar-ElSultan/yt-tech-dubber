@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from src.merger import (
+from src.media.merger import (
     AlignReport,
     MergeCancelledError,
     TIMELINE_SAMPLE_RATE,
@@ -23,7 +23,7 @@ from src.merger import (
     probe_media_streams,
     remux_video_container,
 )
-from src.models import AudioMixMode, DubbedSegment, OutputFormat
+from src.domain.models import AudioMixMode, DubbedSegment, OutputFormat
 
 
 def _write_tone_wav(path: Path, duration_sec: float, freq_hz: float = 440.0, amp: float = 0.5) -> Path:

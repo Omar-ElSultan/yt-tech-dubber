@@ -7,7 +7,7 @@ from typing import Any
 
 from cli import main as cli_main
 from cli import parse_request
-from src.models import ArabicStyle, DownloadMergeRequest, ExportKind, OutputFormat, ProviderName
+from src.domain.models import ArabicStyle, DownloadMergeRequest, ExportKind, OutputFormat, ProviderName
 
 
 class _FakeJobManager:

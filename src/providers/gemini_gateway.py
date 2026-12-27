@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Any, Callable, Generic, Literal, Sequence, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from src.diagnostics import log_event, log_json, redact_secrets
-from src.models import ProviderFailure
-from src.paths import get_user_data_dir
-from src.segment_store import atomic_write_text
+from src.infra.diagnostics import log_event, log_json, redact_secrets
+from src.domain.models import ProviderFailure
+from src.infra.paths import get_user_data_dir
+from src.pipeline.segment_store import atomic_write_text
 
 T = TypeVar("T")
 

@@ -11,7 +11,7 @@ APP_DISPLAY_NAME = "Omar ElSultan dubber"
 APP_SLUG = "omar-elsultan-dubber"
 APP_VERSION = "2.2.0"
 APP_FOLDER_NAME = APP_DISPLAY_NAME
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 def is_frozen() -> bool:
@@ -165,7 +165,7 @@ def configure_bundled_binaries() -> list[Path]:
     if prepend:
         os.environ["PATH"] = os.pathsep.join(prepend + existing_parts)
 
-    from src.secrets_store import load_app_env
+    from src.infra.secrets_store import load_app_env
 
     load_app_env(
         env_path=get_env_file_path(),

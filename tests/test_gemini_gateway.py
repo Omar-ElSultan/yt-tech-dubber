@@ -1,4 +1,4 @@
-"""Deterministic tests for src/gemini_gateway.py using fake clock, fake sleep, and FakeGeminiClient."""
+"""Deterministic tests for src/providers/gemini_gateway.py using fake clock, fake sleep, and FakeGeminiClient."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from google.genai import errors as genai_errors
 
 import live_server
-from src.gemini_gateway import (
+from src.providers.gemini_gateway import (
     AUTH_COOLDOWN_S,
     EmptyResponseError,
     ErrorKind,
@@ -25,7 +25,7 @@ from src.gemini_gateway import (
     classify_error,
     key_fingerprint,
 )
-from src.realtime import LiveSessionManager
+from src.pipeline.realtime import LiveSessionManager
 from tests.fakes import FakeGeminiClient
 
 
@@ -498,7 +498,7 @@ def test_health_exposes_usage_ledger_and_keys_update_resets_gateway(
 ) -> None:
     env_file = tmp_path / ".env"
     monkeypatch.setattr("live_server.get_env_file_path", lambda: env_file)
-    monkeypatch.setattr("src.paths.get_env_file_path", lambda: env_file)
+    monkeypatch.setattr("src.infra.paths.get_env_file_path", lambda: env_file)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY_2", raising=False)
 

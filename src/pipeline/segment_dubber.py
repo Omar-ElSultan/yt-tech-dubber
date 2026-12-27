@@ -7,11 +7,11 @@ import threading
 from concurrent.futures import CancelledError as FutureCancelledError
 from typing import Sequence
 
-from src.audio import DEFAULT_MAX_SPEEDUP, fit_pcm_to_window
-from src.diagnostics import log_event
-from src.gemini_gateway import GeminiGateway
-from src.llm_router import DEFAULT_GEMINI_MODEL, GEMINI_TEXT_FALLBACK_MODELS, LLMRouter
-from src.models import (
+from src.media.audio import DEFAULT_MAX_SPEEDUP, fit_pcm_to_window
+from src.infra.diagnostics import log_event
+from src.providers.gemini_gateway import GeminiGateway
+from src.providers.llm_router import DEFAULT_GEMINI_MODEL, GEMINI_TEXT_FALLBACK_MODELS, LLMRouter
+from src.domain.models import (
     ArabicStyle,
     DEFAULT_GEMINI_VOICE_ID,
     DEFAULT_SPEECH_RATE_PCT,
@@ -19,10 +19,10 @@ from src.models import (
     ProviderFailure,
     TimedSegment,
 )
-from src.prompts import build_live_segment_prompts
-from src.sanitizer import sanitize_for_tts
-from src.segment_store import SegmentStore
-from src.tts import (
+from src.providers.prompts import build_live_segment_prompts
+from src.providers.sanitizer import sanitize_for_tts
+from src.pipeline.segment_store import SegmentStore
+from src.providers.tts import (
     DEFAULT_GEMINI_TTS_MODEL,
     GEMINI_TTS_FALLBACK_MODELS,
     default_voice_for_env,

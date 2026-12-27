@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from src.export_job import JobManifest
-from src.schemas import (
+from src.pipeline.export_job import JobManifest
+from src.domain.schemas import (
     HealthResponse,
     JobManifestSchema,
     JobResponse,

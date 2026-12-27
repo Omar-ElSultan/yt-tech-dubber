@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from src.models import DubbedSegment, TimedSegment
+from src.domain.models import DubbedSegment, TimedSegment
 
 SEGMENT_SCHEMA_VERSION = 2
 DEFAULT_CACHE_MAX_GB = 2.0

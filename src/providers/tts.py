@@ -8,15 +8,15 @@ import threading
 from pathlib import Path
 from typing import Any, Literal, Sequence, overload
 
-from src.audio import fit_audio_to_window, fit_pcm_to_window, probe_audio_duration
-from src.diagnostics import log_issue
-from src.gemini_gateway import (
+from src.media.audio import fit_audio_to_window, fit_pcm_to_window, probe_audio_duration
+from src.infra.diagnostics import log_issue
+from src.providers.gemini_gateway import (
     GatewayExhaustedError,
     GeminiGateway,
     RetryPolicy,
     UsageLedger,
 )
-from src.models import (
+from src.domain.models import (
     ArabicStyle,
     DEFAULT_GEMINI_VOICE_ID,
     DEFAULT_SPEECH_RATE,
@@ -26,8 +26,8 @@ from src.models import (
     MIN_SPEECH_RATE_PCT,
     VOICE_PRESETS,
 )
-from src.secrets_store import get_gemini_api_keys
-from src.segment_store import atomic_write_bytes, encode_pcm_wav_bytes
+from src.infra.secrets_store import get_gemini_api_keys
+from src.pipeline.segment_store import atomic_write_bytes, encode_pcm_wav_bytes
 
 _WINDOWS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RATE_RE = re.compile(r"^([+-]?\d+)%?$")

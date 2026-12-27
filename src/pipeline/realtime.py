@@ -14,10 +14,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from src.diagnostics import log_event, log_issue
-from src.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
-from src.llm_router import LLMRouter
-from src.models import (
+from src.infra.diagnostics import log_event, log_issue
+from src.providers.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
+from src.providers.llm_router import LLMRouter
+from src.domain.models import (
     ArabicStyle,
     DEFAULT_SPEECH_RATE,
     DubbedSegment,
@@ -27,15 +27,15 @@ from src.models import (
     TimedSegment,
     TranscriptCue,
 )
-from src.segment_dubber import SegmentDubber
-from src.segment_store import SegmentStore, atomic_write_text
-from src.transcript import (
+from src.pipeline.segment_dubber import SegmentDubber
+from src.pipeline.segment_store import SegmentStore, atomic_write_text
+from src.media.transcript import (
     extract_video_id,
     fetch_transcript_cues,
     fetch_video_title,
     group_cues_into_segments,
 )
-from src.tts import (
+from src.providers.tts import (
     default_voice_for_env,
     format_speech_rate,
     parse_speech_rate_pct,

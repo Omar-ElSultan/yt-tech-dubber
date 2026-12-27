@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import live_server
-from src import paths
+from src.infra import paths
 
 
 def test_configure_bundled_binaries_prepends_bin_without_duplicating(

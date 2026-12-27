@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from src.models import ArabicStyle
-from src.prompts import build_live_segment_prompts
-from src.sanitizer import sanitize_for_tts
+from src.domain.models import ArabicStyle
+from src.providers.prompts import build_live_segment_prompts
+from src.providers.sanitizer import sanitize_for_tts
 
 
 @pytest.mark.parametrize("style", [ArabicStyle.EGYPTIAN, ArabicStyle.MSA])

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from src.secrets_store import (
+from src.infra.secrets_store import (
     DPAPI_PREFIX,
     FERNET_PREFIX,
     decrypt_secret,

@@ -9,9 +9,9 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from src.app import AppContext, _media_type_for
-from src.models import ProviderName, TranscriptCue
-from src.schemas import CreateSessionPayload, CuePayload  # noqa: F401
-from src.transcript import TranscriptExtractionError
+from src.domain.models import ProviderName, TranscriptCue
+from src.domain.schemas import CreateSessionPayload, CuePayload  # noqa: F401
+from src.media.transcript import TranscriptExtractionError
 
 
 def build_live_router(ctx: AppContext) -> APIRouter:

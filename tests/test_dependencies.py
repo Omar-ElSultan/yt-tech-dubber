@@ -13,8 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import live_server
-from src import dependencies as deps
-from src.dependencies import DependencyManager, ToolStatus
+from src.infra import dependencies as deps
+from src.infra.dependencies import DependencyManager, ToolStatus
 
 
 def _make_fake_ffmpeg_zip(zip_path: Path, *, include_zipslip: bool = False) -> Path:

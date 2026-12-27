@@ -15,8 +15,8 @@ from typing import Any, Literal
 
 import numpy as np
 
-from src.diagnostics import log_event, log_issue, log_json
-from src.models import AudioMixMode, DubbedSegment, OutputFormat
+from src.infra.diagnostics import log_event, log_issue, log_json
+from src.domain.models import AudioMixMode, DubbedSegment, OutputFormat
 
 TIMELINE_SAMPLE_RATE = 24000
 _SAMPLE_WIDTH_BYTES = 2

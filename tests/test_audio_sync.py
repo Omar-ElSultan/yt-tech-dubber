@@ -12,19 +12,19 @@ from typing import Any
 import numpy as np
 import pytest
 
-from src import audio as audio_mod
-from src import merger as merger_mod
-from src import tts as tts_mod
-from src.audio import (
+from src.media import audio as audio_mod
+from src.media import merger as merger_mod
+from src.providers import tts as tts_mod
+from src.media.audio import (
     DEFAULT_MAX_SPEEDUP,
     build_atempo_filter,
     compute_combined_tempo,
     fit_pcm_to_window,
     probe_audio_duration,
 )
-from src.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
-from src.llm_router import LLMProvider, LLMRouter
-from src.merger import (
+from src.providers.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
+from src.providers.llm_router import LLMProvider, LLMRouter
+from src.media.merger import (
     AlignReport,
     DUB_LOUDNORM_FILTER,
     MergeError,
@@ -33,9 +33,9 @@ from src.merger import (
     export_dubbed_audio,
     merge_video_and_dub,
 )
-from src.models import ArabicStyle, AudioMixMode, DubbedSegment, OutputFormat, TranscriptCue
-from src.prompts import build_live_segment_prompts
-from src.realtime import LiveSessionManager
+from src.domain.models import ArabicStyle, AudioMixMode, DubbedSegment, OutputFormat, TranscriptCue
+from src.providers.prompts import build_live_segment_prompts
+from src.pipeline.realtime import LiveSessionManager
 from tests.fakes import FakeGeminiClient
 
 
