@@ -218,7 +218,12 @@ def _format_eta(eta: float | int | None) -> str:
     return f"{m}:{s:02d}"
 
 
-def _locate_downloaded_file(dest_dir: Path, info: dict[str, Any] | None) -> Path | None:
+def _locate_downloaded_file(
+    dest_dir: Path,
+    info: dict[str, Any] | None,
+    *,
+    prefix: str = "source",
+) -> Path | None:
     if isinstance(info, dict):
         requested = info.get("requested_downloads")
         if isinstance(requested, list):
@@ -235,7 +240,7 @@ def _locate_downloaded_file(dest_dir: Path, info: dict[str, Any] | None) -> Path
 
     candidates = [
         p
-        for p in dest_dir.glob("source.*")
+        for p in dest_dir.glob(f"{prefix}.*")
         if p.is_file() and not p.name.endswith(".part") and not p.name.endswith(".ytdl") and p.stat().st_size > 0
     ]
     if not candidates:
@@ -368,3 +373,103 @@ def download_source_video(
     if on_progress is not None:
         on_progress(1.0, "اكتمل تحميل الفيديو الأصلي")
     return downloaded_path
+
+
+def download_audio_for_transcription(
+    url: str,
+    *,
+    dest_dir: Path,
+    max_bitrate_kbps: int = 64,
+    on_progress: Callable[[float, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    ytdlp_factory: Callable[[dict[str, Any]], Any] | None = None,
+    ffmpeg_bin: str | None = None,
+) -> Path:
+    """Download compact audio-only track (bestaudio, <=64kbps opus) for Gemini transcription."""
+    video_id = extract_video_id(url)
+    canonical_url = f"https://www.youtube.com/watch?v={video_id}"
+    target_dir = Path(dest_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    kbps = max(24, int(max_bitrate_kbps))
+    started_at = time.monotonic()
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelledError("Audio download cancelled before start.")
+
+    def _progress_hook(data: dict[str, Any]) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("Audio download cancelled by user.")
+        if on_progress is None:
+            return
+        status = data.get("status")
+        if status == "downloading":
+            total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+            downloaded = data.get("downloaded_bytes") or 0
+            frac = min(0.95, max(0.0, float(downloaded) / float(total))) if total > 0 else 0.0
+            on_progress(frac, f"تحميل الصوت للتفريغ {int(frac * 100)}%")
+        elif status == "finished":
+            on_progress(0.98, "تجهيز ملف الصوت للتفريغ")
+
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "format": f"bestaudio[acodec*=opus][abr<={kbps}]/bestaudio[abr<={kbps}]/bestaudio/best",
+        "format_sort": ["acodec:opus", f"abr:{kbps}"],
+        "outtmpl": str(target_dir / "transcript_audio.%(ext)s"),
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "opus",
+                "preferredquality": str(kbps),
+            }
+        ],
+        "retries": 5,
+        "fragment_retries": 5,
+        "socket_timeout": 20,
+        "progress_hooks": [_progress_hook],
+    }
+    resolved_ffmpeg = shutil.which(ffmpeg_bin) if ffmpeg_bin else shutil.which("ffmpeg")
+    if resolved_ffmpeg:
+        opts["ffmpeg_location"] = str(Path(resolved_ffmpeg).resolve().parent)
+
+    log_event(
+        "downloader",
+        f"Starting audio-only download for transcription ({video_id})",
+        extra={"max_bitrate_kbps": kbps},
+    )
+    factory = ytdlp_factory or _default_ytdlp_factory
+    try:
+        with factory(opts) as ydl:
+            info = ydl.extract_info(canonical_url, download=True)
+    except DownloadCancelledError:
+        log_event("downloader", f"Transcription audio download cancelled for {video_id}", level="WARNING")
+        raise
+    except Exception as exc:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("Audio download cancelled by user.") from exc
+        err = DownloadError(f"Failed to download audio for transcription '{video_id}': {exc}")
+        log_issue("downloader", str(err), exc=exc, context={"video_id": video_id})
+        raise err from exc
+
+    audio_path = _locate_downloaded_file(
+        target_dir,
+        info if isinstance(info, dict) else None,
+        prefix="transcript_audio",
+    )
+    if audio_path is None:
+        err = DownloadError(
+            f"Audio download completed for '{video_id}', but no audio file was found."
+        )
+        log_issue("downloader", str(err), context={"video_id": video_id})
+        raise err
+
+    elapsed = round(time.monotonic() - started_at, 2)
+    log_event(
+        "downloader",
+        f"Finished audio-only download for transcription ({video_id})",
+        extra={"elapsed_s": elapsed, "size_bytes": audio_path.stat().st_size, "file": audio_path.name},
+    )
+    if on_progress is not None:
+        on_progress(1.0, "اكتمل تحميل الصوت للتفريغ")
+    return audio_path

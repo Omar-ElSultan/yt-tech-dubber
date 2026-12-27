@@ -82,3 +82,28 @@ def build_live_segment_prompts(
         f"{segment_text.strip()}"
     )
     return system_prompt, user_prompt
+
+
+def build_audio_transcription_prompts() -> tuple[str, str]:
+    """Return (system_prompt, user_prompt) for caption-less audio transcription into JSON cues."""
+    system_prompt = (
+        "You are a precise audio transcription engine for technical YouTube videos.\n"
+        "Listen carefully to the entire audio track and return a JSON array of timestamped cues.\n"
+        "Each element MUST be an object with exact keys:\n"
+        '  - "start": number (seconds from 0.0 when the utterance begins)\n'
+        '  - "duration": number (strictly positive duration in seconds, > 0)\n'
+        '  - "text": string (clean English transcript of what is spoken in that span)\n\n'
+        "STRICT RULES:\n"
+        "1. Timestamps MUST be strictly ordered chronologically (monotonically non-decreasing `start` values).\n"
+        "2. Group speech into natural sentence or phrase cues of roughly 4 to 12 seconds each.\n"
+        "3. If the speaker speaks English, transcribe accurately verbatim; if the speaker speaks another "
+        "language, translate faithfully into clear English.\n"
+        "4. Preserve all technical terms, programming languages, product names, frameworks, and acronyms "
+        "accurately in English.\n"
+        "5. Omit pure background music, silence, or applause. Return ONLY valid JSON matching the schema."
+    )
+    user_prompt = (
+        "Transcribe the attached audio from start to finish into a JSON array of "
+        "{start, duration, text} objects with monotonic timestamps in seconds."
+    )
+    return system_prompt, user_prompt

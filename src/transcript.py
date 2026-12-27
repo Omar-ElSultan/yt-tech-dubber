@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, quote, urlparse
@@ -23,6 +24,8 @@ _YOUTUBE_HOSTS = {
 }
 _PATH_PREFIXES = ("shorts", "embed", "live", "v")
 _NOISE_CUE_RE = re.compile(r"\[(?:music|applause|laughter|cheering|silence)\]", re.IGNORECASE)
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
+_NO_CAPTIONS_ERROR_NAMES: frozenset[str] = frozenset({"NoTranscriptFound", "TranscriptsDisabled"})
 
 DEFAULT_ENGLISH_LANGUAGES: tuple[str, ...] = ("en", "en-US", "en-GB")
 OEMBED_ENDPOINT = "https://www.youtube.com/oembed"
@@ -30,6 +33,14 @@ OEMBED_ENDPOINT = "https://www.youtube.com/oembed"
 
 class TranscriptExtractionError(RuntimeError):
     """Raised when an English Transcript cannot be retrieved for a Source Video."""
+
+
+class NoCaptionsError(TranscriptExtractionError):
+    """Raised when a Source Video has no usable English captions available."""
+
+
+def _is_no_captions_exception(exc: BaseException) -> bool:
+    return any(cls.__name__ in _NO_CAPTIONS_ERROR_NAMES for cls in type(exc).__mro__)
 
 
 def extract_video_id(url_or_id: str) -> str:
@@ -192,13 +203,118 @@ def fetch_transcript_cues(
     except TranscriptExtractionError:
         raise
     except Exception as exc:
+        if _is_no_captions_exception(exc):
+            raise NoCaptionsError(
+                f"No English captions available for video '{video_id}': {exc}"
+            ) from exc
         raise TranscriptExtractionError(
             f"Failed to fetch English transcript for video '{video_id}': {exc}"
         ) from exc
 
     cues = _normalize_transcript_cues(snippets)
     if not cues:
-        raise TranscriptExtractionError(f"English transcript for video '{video_id}' is empty.")
+        raise NoCaptionsError(f"English transcript for video '{video_id}' is empty.")
+    return cues
+
+
+def build_transcription_response_schema() -> Any:
+    """Return the google-genai structured output Schema for [{start, duration, text}] cues."""
+    from google.genai import types
+
+    return types.Schema(
+        type=types.Type.ARRAY,
+        items=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "start": types.Schema(type=types.Type.NUMBER),
+                "duration": types.Schema(type=types.Type.NUMBER),
+                "text": types.Schema(type=types.Type.STRING),
+            },
+            required=["start", "duration", "text"],
+        ),
+    )
+
+
+def _require_finite_number(value: Any, *, field_name: str, index: int) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TranscriptExtractionError(
+            f"Transcription cue {index} field '{field_name}' must be a number, got {type(value).__name__}."
+        )
+    num = float(value)
+    if not math.isfinite(num):
+        raise TranscriptExtractionError(
+            f"Transcription cue {index} field '{field_name}' must be finite."
+        )
+    return num
+
+
+def parse_transcription_cues_json(raw_json: str) -> list[TranscriptCue]:
+    """Parse and strictly validate Gemini JSON transcription output [{start, duration, text}]."""
+    payload_str = (raw_json or "").strip()
+    if not payload_str:
+        raise TranscriptExtractionError("Gemini audio transcription returned empty JSON.")
+
+    fence_match = _JSON_FENCE_RE.match(payload_str)
+    if fence_match:
+        payload_str = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(payload_str)
+    except json.JSONDecodeError as exc:
+        raise TranscriptExtractionError(
+            f"Gemini audio transcription returned invalid JSON: {exc}"
+        ) from exc
+
+    if not isinstance(parsed, list) or not parsed:
+        raise TranscriptExtractionError(
+            "Gemini audio transcription JSON must be a non-empty list of cues."
+        )
+
+    cues: list[TranscriptCue] = []
+    prev_start: float | None = None
+
+    for idx, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            raise TranscriptExtractionError(
+                f"Transcription cue {idx} must be a JSON object."
+            )
+        if "start" not in item or "duration" not in item or "text" not in item:
+            raise TranscriptExtractionError(
+                f"Transcription cue {idx} missing required keys (start, duration, text)."
+            )
+
+        start = _require_finite_number(item["start"], field_name="start", index=idx)
+        duration = _require_finite_number(item["duration"], field_name="duration", index=idx)
+
+        if start < 0.0:
+            raise TranscriptExtractionError(
+                f"Transcription cue {idx} has negative start timestamp ({start})."
+            )
+        if duration <= 0.0:
+            raise TranscriptExtractionError(
+                f"Transcription cue {idx} has non-positive duration ({duration})."
+            )
+        if prev_start is not None and start < prev_start:
+            raise TranscriptExtractionError(
+                f"Transcription cue {idx} has non-monotonic timestamp ({start} < {prev_start})."
+            )
+        prev_start = start
+
+        raw_text = item["text"]
+        if not isinstance(raw_text, str):
+            raise TranscriptExtractionError(
+                f"Transcription cue {idx} field 'text' must be a string."
+            )
+        cleaned = _clean_cue_text(raw_text)
+        if not cleaned:
+            continue
+
+        cues.append(TranscriptCue(text=cleaned, start=start, duration=duration))
+
+    if not cues:
+        raise TranscriptExtractionError(
+            "Gemini audio transcription JSON contained no usable speech cues."
+        )
     return cues
 
 

@@ -13,7 +13,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from src.diagnostics import log_event, log_issue, log_json
-from src.downloader import DownloadCancelledError, download_source_video
+from src.downloader import (
+    DownloadCancelledError,
+    download_audio_for_transcription,
+    download_source_video,
+)
 from src.gemini_gateway import GatewayExhaustedError, GeminiGateway, UsageLedger
 from src.llm_router import AllProvidersFailedError, LLMRouter, ProviderRateLimitError
 from src.merger import (
@@ -39,14 +43,18 @@ from src.models import (
     TimedSegment,
     TranscriptCue,
 )
+from src.prompts import build_audio_transcription_prompts
 from src.secrets_store import get_gemini_api_keys
 from src.segment_dubber import SegmentDubber, default_text_models, default_tts_models
 from src.segment_store import SegmentStore, atomic_write_text
 from src.transcript import (
+    NoCaptionsError,
+    build_transcription_response_schema,
     extract_video_id,
     fetch_transcript_cues,
     fetch_video_title,
     group_cues_into_segments,
+    parse_transcription_cues_json,
 )
 from src.tts import (
     _format_arabic_wait,
@@ -433,6 +441,7 @@ class ExportJobRunner:
         router_factory: Callable[[], LLMRouter] | None = None,
         transcript_api_cls: Any = None,
         download_fn: Callable[..., Path] = download_source_video,
+        download_audio_fn: Callable[..., Path] = download_audio_for_transcription,
         remux_fn: Callable[..., Path] = remux_video_container,
         build_track_fn: Callable[..., AlignReport | Path] = build_aligned_dub_track,
         merge_fn: Callable[..., Path] = merge_video_and_dub,
@@ -448,6 +457,7 @@ class ExportJobRunner:
         self._router_factory = router_factory
         self._transcript_api_cls = transcript_api_cls
         self._download_fn = download_fn
+        self._download_audio_fn = download_audio_fn
         self._remux_fn = remux_fn
         self._build_track_fn = build_track_fn
         self._merge_fn = merge_fn
@@ -471,6 +481,74 @@ class ExportJobRunner:
     def _check_cancel(cancel_event: threading.Event) -> None:
         if cancel_event.is_set():
             raise ExportCancelledError("تم إلغاء المهمة.")
+
+    def _transcribe_captionless_video(
+        self,
+        *,
+        manifest: JobManifest,
+        req: DownloadMergeRequest,
+        video_id: str,
+        temp_dir: Path,
+        on_status: Callable[[float, str], None],
+        cancel_event: threading.Event,
+    ) -> list[TranscriptCue]:
+        """Fallback for videos without English captions: download <=64kbps opus & transcribe via Gemini."""
+        self._check_cancel(cancel_event)
+        audio_dl_dir = temp_dir / "captionless_audio"
+        audio_dl_dir.mkdir(parents=True, exist_ok=True)
+        audio_path: Path | None = None
+        try:
+            on_status(0.035, "لا توجد ترجمة نصية — جاري تحميل الصوت للتفريغ عبر Gemini")
+            audio_path = Path(
+                self._download_audio_fn(
+                    req.url,
+                    dest_dir=audio_dl_dir,
+                    max_bitrate_kbps=64,
+                    cancel_event=cancel_event,
+                )
+            )
+            self._check_cancel(cancel_event)
+            on_status(0.045, "جاري استخراج النص الزمني من الصوت عبر Gemini")
+            system_prompt, user_prompt = build_audio_transcription_prompts()
+            active_gw = self._active_gateway()
+            result = active_gw.generate_text(
+                models=default_text_models(),
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=0.1,
+                response_mime_type="application/json",
+                response_schema=build_transcription_response_schema(),
+                audio_file=audio_path,
+                cancel_event=cancel_event,
+            )
+            cues = parse_transcription_cues_json(result.value)
+            log_json(
+                "export_job",
+                "captionless_transcription_ok",
+                job_id=manifest.job_id,
+                video_id=video_id,
+                cues_count=len(cues),
+                model=result.model,
+                key_slot=result.key_slot,
+            )
+            return cues
+        except Exception as exc:
+            if not cancel_event.is_set():
+                log_json(
+                    "export_job",
+                    "captionless_transcription_error",
+                    job_id=manifest.job_id,
+                    video_id=video_id,
+                    error=str(exc) or type(exc).__name__,
+                )
+            raise
+        finally:
+            if audio_path is not None:
+                try:
+                    audio_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            shutil.rmtree(audio_dl_dir, ignore_errors=True)
 
     def _stage_download(
         self,
@@ -805,11 +883,26 @@ class ExportJobRunner:
             if req.export_kind != ExportKind.VIDEO_ONLY:
                 cues = _load_job_cues(job_dir)
                 if cues is None:
-                    cues = (
-                        list(prefetched_cues)
-                        if prefetched_cues
-                        else fetch_transcript_cues(video_id, api_cls=self._transcript_api_cls)
-                    )
+                    if prefetched_cues:
+                        cues = list(prefetched_cues)
+                    else:
+                        try:
+                            cues = fetch_transcript_cues(
+                                video_id, api_cls=self._transcript_api_cls
+                            )
+                        except NoCaptionsError:
+                            log_event(
+                                "export_job",
+                                f"No English captions for {video_id}; running Gemini audio transcription fallback",
+                            )
+                            cues = self._transcribe_captionless_video(
+                                manifest=manifest,
+                                req=req,
+                                video_id=video_id,
+                                temp_dir=temp_dir,
+                                on_status=lambda prog, msg: _notify(JobStage.PROBING, prog, msg),
+                                cancel_event=cancel_event,
+                            )
                     _save_job_cues(job_dir, cues)
                 segments = group_cues_into_segments(
                     cues,

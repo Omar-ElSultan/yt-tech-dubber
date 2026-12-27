@@ -35,6 +35,20 @@ _RETRY_DELAY_RE = re.compile(
     r"(?:retryDelay['\":\s]+|retry in\s+)(\d+(?:\.\d+)?)s",
     re.IGNORECASE,
 )
+_AUDIO_MIME_BY_EXT: dict[str, str] = {
+    ".opus": "audio/ogg",
+    ".ogg": "audio/ogg",
+    ".webm": "audio/webm",
+    ".m4a": "audio/m4a",
+    ".mp3": "audio/mp3",
+    ".wav": "audio/wav",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+}
+
+
+def _infer_audio_mime_type(audio_path: Path) -> str:
+    return _AUDIO_MIME_BY_EXT.get(audio_path.suffix.lower(), "audio/ogg")
 _AUTH_CODE_RE = re.compile(r"(?<![a-z0-9])40[13](?![a-z0-9])")
 _RATE_CODE_RE = re.compile(r"(?<![a-z0-9])429(?![a-z0-9])")
 _TRANSIENT_CODE_RE = re.compile(r"(?<![a-z0-9])50[0234](?![a-z0-9])")
@@ -874,25 +888,109 @@ class GeminiGateway:
         system_prompt: str,
         user_prompt: str,
         temperature: float = 0.4,
+        response_mime_type: str | None = None,
+        response_schema: Any = None,
+        audio_file: Path | str | None = None,
+        audio_mime_type: str | None = None,
         cancel_event: threading.Event | None = None,
         only_key: str | None = None,
     ) -> GatewayResult[str]:
-        """Generate text through the configured Gemini key/model chain."""
+        """Generate text through the configured Gemini key/model chain.
+
+        Optionally uploads `audio_file` via the Gemini Files API (and deletes the remote
+        file in a `finally:` block) and applies structured JSON output schema config.
+        Always billed against text quota (`kind="text"`).
+        """
         from google.genai import types
 
-        def _call(client: Any, model: str) -> str:
-            response = client.models.generate_content(
-                model=model,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=temperature,
-                ),
+        resolved_audio: Path | None = None
+        resolved_mime: str | None = None
+        if audio_file is not None:
+            resolved_audio = Path(audio_file)
+            if not resolved_audio.is_file():
+                raise FileNotFoundError(
+                    f"Audio file for Gemini upload not found: {resolved_audio}"
+                )
+            resolved_mime = (audio_mime_type or "").strip() or _infer_audio_mime_type(
+                resolved_audio
             )
-            text = (getattr(response, "text", None) or "").strip()
-            if not text:
-                raise EmptyResponseError(f"Gemini ({model}) returned an empty response.")
-            return text
+
+        def _build_config() -> Any:
+            cfg_kwargs: dict[str, Any] = {
+                "system_instruction": system_prompt,
+                "temperature": temperature,
+            }
+            if response_mime_type is not None:
+                cfg_kwargs["response_mime_type"] = response_mime_type
+            if response_schema is not None:
+                cfg_kwargs["response_schema"] = response_schema
+            return types.GenerateContentConfig(**cfg_kwargs)
+
+        def _call(client: Any, model: str) -> str:
+            uploaded: Any = None
+            uploaded_name: str | None = None
+            try:
+                contents: Any = user_prompt
+                if resolved_audio is not None:
+                    upload_cfg = (
+                        types.UploadFileConfig(mime_type=resolved_mime)
+                        if resolved_mime
+                        else None
+                    )
+                    uploaded = client.files.upload(
+                        file=str(resolved_audio),
+                        config=upload_cfg,
+                    )
+                    uploaded_name = getattr(uploaded, "name", None)
+                    wait_deadline = self._clock() + min(
+                        120.0, max(10.0, float(self._policy.request_timeout_s))
+                    )
+                    while True:
+                        state_obj = getattr(uploaded, "state", None)
+                        state_name = (
+                            getattr(state_obj, "name", None) or str(state_obj or "")
+                        ).upper()
+                        if state_name.endswith("PROCESSING"):
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise InterruptedError("Gemini request cancelled.")
+                            if self._clock() >= wait_deadline:
+                                raise TimeoutError(
+                                    "Timed out waiting for Gemini Files API audio processing."
+                                )
+                            self._sleep_cancellable(1.0, cancel_event)
+                            if uploaded_name and hasattr(client.files, "get"):
+                                uploaded = client.files.get(name=uploaded_name)
+                            else:
+                                break
+                        elif state_name.endswith("FAILED"):
+                            raise RuntimeError(
+                                "Gemini Files API failed while processing uploaded audio."
+                            )
+                        else:
+                            break
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Gemini request cancelled.")
+                    contents = [uploaded, user_prompt]
+
+                response = client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=_build_config(),
+                )
+                text = (getattr(response, "text", None) or "").strip()
+                if not text:
+                    raise EmptyResponseError(f"Gemini ({model}) returned an empty response.")
+                return text
+            finally:
+                if uploaded_name and hasattr(client, "files") and hasattr(client.files, "delete"):
+                    try:
+                        client.files.delete(name=uploaded_name)
+                    except Exception as cleanup_exc:
+                        log_event(
+                            "gemini_gateway",
+                            f"Failed to delete uploaded Gemini file '{uploaded_name}': {cleanup_exc}",
+                            level="WARNING",
+                        )
 
         return self._execute(
             kind="text",

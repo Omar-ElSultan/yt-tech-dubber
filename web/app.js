@@ -1139,7 +1139,7 @@
       $("probe-duration").textContent = formatTime(data.duration);
       $("probe-captions").textContent = data.has_english_captions
         ? "الترجمة الإنجليزية: متوفرة"
-        : "الترجمة الإنجليزية: غير متوفرة";
+        : "الترجمة الإنجليزية: غير متوفرة (تفريغ صوتي تلقائي عبر Gemini عند التصدير)";
 
       const img = $("probe-thumb");
       if (data.thumbnail_url) {

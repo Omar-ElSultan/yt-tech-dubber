@@ -15,7 +15,7 @@ from typing import Any, Callable
 from urllib.parse import quote
 
 from src.diagnostics import log_event
-from src.downloader import download_source_video
+from src.downloader import download_audio_for_transcription, download_source_video
 from src.export_job import (
     EXPORT_WINDOW_PROFILE,
     ExportCancelledError,
@@ -57,6 +57,7 @@ from src.realtime import DEFAULT_LIVE_CACHE_DIR, LiveSessionManager
 from src.secrets_store import get_gemini_api_keys
 from src.segment_store import SegmentStore, evict_cache
 from src.transcript import (
+    NoCaptionsError,
     extract_video_id,
     fetch_transcript_cues,
     fetch_video_title,
@@ -289,6 +290,7 @@ class DownloadJobManager:
         transcript_api_cls: Any = None,
         auto_fit_duration: bool | None = None,
         download_fn: Callable[..., Path] = download_source_video,
+        download_audio_fn: Callable[..., Path] = download_audio_for_transcription,
         remux_fn: Callable[..., Path] = remux_video_container,
         build_track_fn: Callable[..., AlignReport | Path] = build_aligned_dub_track,
         merge_fn: Callable[..., Path] = merge_video_and_dub,
@@ -303,6 +305,7 @@ class DownloadJobManager:
         self._transcript_api_cls = transcript_api_cls
         self._auto_fit_duration = auto_fit_duration
         self._download_fn = download_fn
+        self._download_audio_fn = download_audio_fn
         self._remux_fn = remux_fn
         self._build_track_fn = build_track_fn
         self._merge_fn = merge_fn
@@ -532,6 +535,7 @@ class DownloadJobManager:
             router_factory=self._effective_router_factory(),
             transcript_api_cls=self._effective_transcript_api_cls(),
             download_fn=self._download_fn,
+            download_audio_fn=self._download_audio_fn,
             remux_fn=self._remux_fn,
             build_track_fn=self._build_track_fn,
             merge_fn=self._merge_fn,
@@ -558,6 +562,10 @@ class DownloadJobManager:
             if not pf.sufficient and pf.message_ar:
                 preflight_warning = pf.message_ar
                 initial_message = pf.message_ar
+        except NoCaptionsError:
+            with self._lock:
+                self._pending_cues.pop(video_id, None)
+            initial_message = "لا توجد ترجمة نصية — سيتم التفريغ الصوتي عبر Gemini"
         except Exception:
             with self._lock:
                 self._pending_cues.pop(video_id, None)
