@@ -1,15 +1,13 @@
-"""Tests at the public transcript extraction and chunking seam (src/transcript.py)."""
+"""Tests at the public transcript cue extraction seam (src/transcript.py)."""
 
 from __future__ import annotations
 
 import pytest
 
 from src.transcript import (
-    chunk_transcript,
     extract_video_id,
-    fetch_transcript_text,
+    fetch_transcript_cues,
     fetch_video_title,
-    load_source_video,
 )
 from tests.conftest import FakeSnippet
 
@@ -47,7 +45,7 @@ def test_extract_video_id_rejects_invalid_inputs(bad_url: str) -> None:
         extract_video_id(bad_url)
 
 
-def test_fetch_transcript_supports_v1_instance_api() -> None:
+def test_fetch_transcript_cues_supports_v1_instance_api() -> None:
     class FakeV1Api:
         def fetch(self, video_id: str, languages: list[str] | tuple[str, ...] = ("en",)):
             assert video_id == "dQw4w9WgXcQ"
@@ -57,11 +55,11 @@ def test_fetch_transcript_supports_v1_instance_api() -> None:
                 FakeSnippet(text="Today we build MCP tools.", start=2.0, duration=2.0),
             ]
 
-    text = fetch_transcript_text("dQw4w9WgXcQ", api_cls=FakeV1Api)
-    assert text == "Hello agents. Today we build MCP tools."
+    cues = fetch_transcript_cues("dQw4w9WgXcQ", api_cls=FakeV1Api)
+    assert [c.text for c in cues] == ["Hello agents.", "Today we build MCP tools."]
 
 
-def test_fetch_transcript_falls_back_to_regional_english_track_on_no_transcript_found() -> None:
+def test_fetch_transcript_cues_falls_back_to_regional_english_track_on_no_transcript_found() -> None:
     class NoTranscriptFound(Exception):
         pass
 
@@ -78,10 +76,11 @@ def test_fetch_transcript_falls_back_to_regional_english_track_on_no_transcript_
         def list(self, video_id: str):
             return [RegionalTrack()]
 
-    assert fetch_transcript_text("dQw4w9WgXcQ", api_cls=FakeV1ApiWithRegional) == "Australian English AI talk."
+    cues = fetch_transcript_cues("dQw4w9WgXcQ", api_cls=FakeV1ApiWithRegional)
+    assert [c.text for c in cues] == ["Australian English AI talk."]
 
 
-def test_fetch_transcript_supports_legacy_static_api() -> None:
+def test_fetch_transcript_cues_supports_legacy_static_api() -> None:
     class FakeLegacyApi:
         @staticmethod
         def get_transcript(video_id: str, languages: list[str]):
@@ -92,8 +91,8 @@ def test_fetch_transcript_supports_legacy_static_api() -> None:
                 {"text": "Model routing saves tokens.", "start": 2.0, "duration": 2.0},
             ]
 
-    text = fetch_transcript_text("dQw4w9WgXcQ", api_cls=FakeLegacyApi)
-    assert text == "Prompt engineering matters. Model routing saves tokens."
+    cues = fetch_transcript_cues("dQw4w9WgXcQ", api_cls=FakeLegacyApi)
+    assert [c.text for c in cues] == ["Prompt engineering matters.", "Model routing saves tokens."]
 
 
 def test_fetch_video_title_handles_oembed_success_null_title_and_failure() -> None:
@@ -112,46 +111,3 @@ def test_fetch_video_title_handles_oembed_success_null_title_and_failure() -> No
         fetch_video_title("dQw4w9WgXcQ", http_get_json=lambda url, timeout: (_ for _ in ()).throw(OSError("offline")))
         == "dQw4w9WgXcQ"
     )
-
-
-def test_chunk_transcript_splits_at_sentence_boundaries_without_dropping_text() -> None:
-    sentences = [
-        "AI Agents orchestrate complex workflows.",
-        "They call external tools through MCP servers.",
-        "Prompt caching reduces token latency significantly!",
-        "Does model routing handle rate limits automatically?",
-        "Docker containers keep local environments reproducible.",
-    ]
-    transcript = " ".join(sentences)
-
-    chunks = chunk_transcript(transcript, max_chars=95)
-
-    assert len(chunks) >= 3
-    assert all(len(c) <= 95 for c in chunks)
-    assert all(c[-1] in ".!?" for c in chunks)
-    assert " ".join(chunks) == transcript
-
-
-def test_chunk_transcript_handles_unpunctuated_long_transcript_at_word_boundaries() -> None:
-    # Auto-generated YouTube Transcripts often lack periods for long stretches
-    long_sentence = " ".join(f"token{i}" for i in range(60))
-    chunks = chunk_transcript(long_sentence, max_chars=100)
-
-    assert len(chunks) > 1
-    assert all(len(c) <= 100 for c in chunks)
-    assert " ".join(chunks) == long_sentence
-
-
-def test_load_source_video_combines_id_title_and_transcript() -> None:
-    class FakeApi:
-        def fetch(self, video_id: str, languages=("en",)):
-            return [FakeSnippet(text="Docker and RAG in production.")]
-
-    video = load_source_video(
-        "https://youtu.be/dQw4w9WgXcQ",
-        api_cls=FakeApi,
-        http_get_json=lambda url, timeout: {"title": "RAG in Docker"},
-    )
-    assert video.video_id == "dQw4w9WgXcQ"
-    assert video.title == "RAG in Docker"
-    assert video.transcript == "Docker and RAG in production."

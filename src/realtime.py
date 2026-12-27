@@ -23,7 +23,6 @@ from src.models import (
     ProviderFailure,
     ProviderName,
     SegmentStatus,
-    TTSEngine,
     TimedSegment,
     TranscriptCue,
 )
@@ -73,7 +72,6 @@ class LiveDubbingSession:
         router: LLMRouter,
         provider: ProviderName = ProviderName.GEMINI,
         style: ArabicStyle = ArabicStyle.EGYPTIAN,
-        tts_engine: TTSEngine = TTSEngine.GEMINI,
         voice: str | None = None,
         rate: int | str = DEFAULT_SPEECH_RATE,
         window_profile: str = "live",
@@ -88,7 +86,6 @@ class LiveDubbingSession:
         self.segments = segments
         self.provider = provider
         self.style = style
-        self.tts_engine = tts_engine
         self.voice = (voice or "").strip() or default_voice_for_env()
         self.rate = format_speech_rate(rate)
         self.window_profile = window_profile if window_profile in WINDOW_PROFILES else "live"
@@ -105,7 +102,6 @@ class LiveDubbingSession:
 
         self._lock = threading.Lock()
         self._demoted_providers: list[str] = []
-        self._locked_tts_engine: TTSEngine | None = None
         self._locked_voice: str | None = None
         self._locked_gemini_model: str | None = None
         self._load_voice_lock()
@@ -158,9 +154,6 @@ class LiveDubbingSession:
             return
         try:
             data = json.loads(lock_file.read_text(encoding="utf-8"))
-            eng_raw = str(data.get("engine") or "").strip().lower()
-            if eng_raw == TTSEngine.GEMINI.value:
-                self._locked_tts_engine = TTSEngine.GEMINI
             voice_raw = str(data.get("voice") or "").strip()
             if voice_raw:
                 self._locked_voice = voice_raw
@@ -171,11 +164,11 @@ class LiveDubbingSession:
             pass
 
     def _save_voice_lock_locked(self) -> None:
-        if self._locked_tts_engine is None and not self._locked_voice:
+        if not self._locked_voice and not self._locked_gemini_model:
             return
         try:
             payload = {
-                "engine": self._locked_tts_engine.value if self._locked_tts_engine else "",
+                "engine": "gemini",
                 "voice": self._locked_voice or "",
                 "model": self._locked_gemini_model or "",
             }
@@ -250,7 +243,6 @@ class LiveDubbingSession:
         translation = self._router.generate(
             sys_prompt,
             usr_prompt,
-            preferred_provider=self.provider,
             demoted_providers=demoted_snapshot,
         )
         arabic_text = sanitize_for_tts(translation.text)
@@ -407,7 +399,6 @@ class LiveDubbingSession:
                 for ahead in range(index + 1, min(len(self.segments), index + 4)):
                     self._schedule_translation_locked(ahead)
 
-            eff_engine = TTSEngine.GEMINI
             eff_voice = locked_voice or self.voice
             eff_model = locked_model
 
@@ -421,7 +412,6 @@ class LiveDubbingSession:
                 target_mp3,
                 voice=eff_voice,
                 rate=self.rate,
-                tts_engine=eff_engine,
                 style=self.style,
                 gemini_client=self._gemini_tts_client,
                 gemini_clients=self._gemini_tts_clients,
@@ -436,9 +426,6 @@ class LiveDubbingSession:
             winning_model = (tts_meta.get("model") or "").strip()
             with self._lock:
                 lock_changed = False
-                if self._locked_tts_engine != TTSEngine.GEMINI:
-                    self._locked_tts_engine = TTSEngine.GEMINI
-                    lock_changed = True
                 if winning_voice and self._locked_voice != winning_voice:
                     lock_changed = True
                     log_event(
@@ -447,7 +434,7 @@ class LiveDubbingSession:
                         extra={
                             "video_id": self.video_id,
                             "segment": index,
-                            "engine": TTSEngine.GEMINI.value,
+                            "engine": "gemini",
                             "voice": winning_voice,
                             "model": winning_model or "default",
                         },
@@ -564,7 +551,6 @@ class LiveSessionManager:
         url: str,
         provider: ProviderName = ProviderName.GEMINI,
         style: ArabicStyle = ArabicStyle.EGYPTIAN,
-        tts_engine: TTSEngine = TTSEngine.GEMINI,
         voice: str | None = None,
         rate: int | str = DEFAULT_SPEECH_RATE,
         start_time: float = 0.0,
@@ -619,7 +605,6 @@ class LiveSessionManager:
             router=self._router_factory(),
             provider=provider,
             style=style,
-            tts_engine=tts_engine,
             voice=resolved_voice,
             rate=formatted_rate,
             window_profile=resolved_profile,

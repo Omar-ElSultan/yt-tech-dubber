@@ -1,5 +1,7 @@
 # Use the `openai` SDK for Groq, OpenRouter, and Custom Endpoints
 
+**Status: Superseded** — project is Google AI Studio-only (`google-genai`).
+
 We route Groq (`https://api.groq.com/openai/v1`), OpenRouter (`https://openrouter.ai/api/v1`), and any custom OpenAI-compatible endpoint through one `OpenAICompatibleProvider` backed by the official `openai` SDK, keeping only `google-genai` as a second SDK for Gemini.
 
 ## Considered Options

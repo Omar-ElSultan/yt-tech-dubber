@@ -1,8 +1,8 @@
-"""Strict Arabic tech-dubbing prompts for Full Translation and Audio Summary modes."""
+"""Strict Arabic tech-dubbing prompts for time-aligned YouTube dubbing segments."""
 
 from __future__ import annotations
 
-from src.models import ArabicStyle, DubbingMode
+from src.models import ArabicStyle
 
 _SHARED_RULES = """You are an expert bilingual technical podcast writer and Arabic tech dubbing scriptwriter.
 Transform the provided English technical YouTube transcript into a natural spoken Arabic Dubbing Script.
@@ -28,82 +28,6 @@ _STYLE_INSTRUCTIONS: dict[ArabicStyle, str] = {
         "Use clear, modern, approachable spoken MSA for all explanations — natural cadence without archaic phrasing — while keeping every English technical term verbatim in English."
     ),
 }
-
-_MODE_INSTRUCTIONS: dict[DubbingMode, str] = {
-    DubbingMode.FULL: (
-        "MODE: Full Translation. "
-        "Provide an accurate, complete spoken Arabic translation of the entire Transcript Chunk without dropping technical details, examples, architecture steps, or caveats."
-    ),
-    DubbingMode.SUMMARY: (
-        "MODE: Audio Summary. "
-        "Produce a crisp, well-structured spoken audio breakdown (~25–35% of the original length) that preserves every key technical insight, architecture decision, tool name, and actionable takeaway while removing repetition, banter, sponsors, and filler words."
-    ),
-}
-
-
-def build_translation_prompts(
-    chunk: str,
-    mode: DubbingMode,
-    style: ArabicStyle,
-    *,
-    chunk_index: int = 1,
-    total_chunks: int = 1,
-) -> tuple[str, str]:
-    """Return (system_prompt, user_prompt) for translating a single Transcript Chunk."""
-    system_prompt = "\n\n".join(
-        [
-            _SHARED_RULES,
-            _STYLE_INSTRUCTIONS[style],
-            _MODE_INSTRUCTIONS[mode],
-        ]
-    )
-
-    if total_chunks > 1:
-        position_note = (
-            f"This is Transcript Chunk {chunk_index} of {total_chunks} from a longer technical video. "
-            "Maintain smooth spoken continuity without adding repetitive greetings or conclusions in middle chunks."
-        )
-    else:
-        position_note = "This is the complete English Transcript of the Source Video."
-
-    user_prompt = (
-        f"{position_note}\n"
-        "Remember: Keep ALL English technical/AI terms and product names in English Latin letters, "
-        "write all explanations in the requested Arabic style, and output PLAIN TEXT ONLY.\n\n"
-        f"English Transcript:\n{chunk.strip()}"
-    )
-    return system_prompt, user_prompt
-
-
-def build_synthesis_prompts(
-    chunk_summaries: list[str],
-    style: ArabicStyle,
-) -> tuple[str, str]:
-    """Return (system_prompt, user_prompt) to unify multi-chunk Audio Summaries into one flow."""
-    system_prompt = "\n\n".join(
-        [
-            _SHARED_RULES,
-            _STYLE_INSTRUCTIONS[style],
-            (
-                "MODE: Final Audio Summary Synthesis. "
-                "Merge the chunk summaries below into ONE cohesive, well-paced spoken Arabic Dubbing Script. "
-                "Remove cross-chunk repetition while keeping every important technical concept and EVERY English technical term verbatim in English Latin letters."
-            ),
-        ]
-    )
-
-    joined = "\n\n".join(
-        f"Chunk {idx}:\n{summary.strip()}"
-        for idx, summary in enumerate(chunk_summaries, start=1)
-        if summary.strip()
-    )
-    user_prompt = (
-        "Combine these partial Arabic summaries into one seamless spoken Dubbing Script. "
-        "Keep ALL English technical terms in English, keep all explanations in the requested Arabic style, and output PLAIN TEXT ONLY:\n\n"
-        f"{joined}"
-    )
-    return system_prompt, user_prompt
-
 
 def build_live_segment_prompts(
     segment_text: str,

@@ -23,7 +23,6 @@ from src.models import (
     GEMINI_VOICE_PRESETS,
     MAX_SPEECH_RATE_PCT,
     MIN_SPEECH_RATE_PCT,
-    TTSEngine,
     VOICE_PRESETS,
 )
 from src.secrets_store import get_gemini_api_keys
@@ -44,8 +43,6 @@ GEMINI_TTS_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-3.8-flash-tts",
 )
 GEMINI_PCM_SAMPLE_RATE = 24000
-
-_LEGACY_FEMALE_EDGE_VOICES = frozenset({"ar-EG-SalmaNeural", "ar-SA-ZariyahNeural"})
 
 _GEMINI_QUOTA_LOCK = threading.Lock()
 # Maps (slot_cooldown_id, model_name) -> (expiry_monotonic, reason) where reason is "auth" or "daily_quota"
@@ -205,14 +202,11 @@ def format_speech_rate(rate: int | str) -> str:
     return f"{pct:+d}%"
 
 
-def resolve_voice(voice: str, *, engine: TTSEngine = TTSEngine.GEMINI) -> str:
-    """Normalize a voice ID to a supported Google AI Studio voice (preserving gender on legacy names)."""
-    _ = engine
+def resolve_voice(voice: str) -> str:
+    """Normalize a voice ID to a supported Google AI Studio voice."""
     cleaned = (voice or "").strip()
     if cleaned in GEMINI_VOICE_PRESETS:
         return cleaned
-    if cleaned in _LEGACY_FEMALE_EDGE_VOICES:
-        return "Kore"
     return DEFAULT_GEMINI_VOICE_ID
 
 
@@ -224,27 +218,6 @@ def slugify_filename(title: str, max_len: int = 72) -> str:
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip("._ ")
     return cleaned
-
-
-_slugify_filename = slugify_filename
-
-
-def build_output_paths(
-    title: str,
-    video_id: str,
-    output_dir: Path | str = Path("outputs"),
-) -> tuple[Path, Path]:
-    """Build clean, Windows-safe (.txt, .mp3) output paths inside outputs/."""
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    safe_title = _slugify_filename(title)
-    if not safe_title or safe_title == video_id:
-        base_name = video_id
-    else:
-        base_name = f"{safe_title}_{video_id}"
-
-    return out_dir / f"{base_name}.txt", out_dir / f"{base_name}.mp3"
 
 
 def split_tts_text(text: str, max_chars: int = DEFAULT_GEMINI_TTS_CHUNK_CHARS) -> list[str]:
@@ -403,7 +376,7 @@ def synthesize_speech_gemini(
         raise ValueError("Cannot synthesize speech from an empty script.")
 
     rate_pct = parse_speech_rate_pct(rate)
-    chosen_voice = resolve_voice(voice, engine=TTSEngine.GEMINI)
+    chosen_voice = resolve_voice(voice)
     mp3_path = Path(output_mp3)
     mp3_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -566,7 +539,7 @@ def synthesize_speech_gemini(
         pcm_buffer.extend(piece_pcm)
 
     if result_meta is not None:
-        result_meta["engine"] = TTSEngine.GEMINI.value
+        result_meta["engine"] = "gemini"
         result_meta["voice"] = chosen_voice
         result_meta["model"] = winning_model
         result_meta["key_slot"] = winning_slot
@@ -580,7 +553,6 @@ def synthesize_speech(
     *,
     voice: str = DEFAULT_VOICE_ID,
     rate: int | str = DEFAULT_SPEECH_RATE,
-    tts_engine: TTSEngine = TTSEngine.GEMINI,
     style: ArabicStyle = ArabicStyle.EGYPTIAN,
     gemini_client: Any = None,
     gemini_clients: Sequence[Any] | None = None,
@@ -589,7 +561,6 @@ def synthesize_speech(
     result_meta: dict[str, str] | None = None,
 ) -> Path:
     """Unified TTS entry point backed exclusively by Google AI Studio Gemini Native TTS."""
-    _ = tts_engine
     return synthesize_speech_gemini(
         text,
         output_mp3,
@@ -602,40 +573,6 @@ def synthesize_speech(
         max_chunk_chars=max_chunk_chars or DEFAULT_GEMINI_TTS_CHUNK_CHARS,
         result_meta=result_meta,
     )
-
-
-def save_dubbing_output(
-    *,
-    script_text: str,
-    title: str,
-    video_id: str,
-    output_dir: Path | str = Path("outputs"),
-    voice: str = DEFAULT_VOICE_ID,
-    rate: int | str = DEFAULT_SPEECH_RATE,
-    tts_engine: TTSEngine = TTSEngine.GEMINI,
-    style: ArabicStyle = ArabicStyle.EGYPTIAN,
-    gemini_client: Any = None,
-    gemini_clients: Sequence[Any] | None = None,
-) -> tuple[Path, Path]:
-    """Validate inputs, persist the cleaned script (.txt), and synthesize audio (.mp3)."""
-    cleaned_text = (script_text or "").strip()
-    if not cleaned_text:
-        raise ValueError("Cannot save dubbing output from an empty script.")
-    formatted_rate = format_speech_rate(rate)
-
-    txt_path, mp3_path = build_output_paths(title=title, video_id=video_id, output_dir=output_dir)
-    txt_path.write_text(cleaned_text, encoding="utf-8")
-    actual_audio_path = synthesize_speech(
-        cleaned_text,
-        mp3_path,
-        voice=voice,
-        rate=formatted_rate,
-        tts_engine=tts_engine,
-        style=style,
-        gemini_client=gemini_client,
-        gemini_clients=gemini_clients,
-    )
-    return txt_path, actual_audio_path
 
 
 def list_voice_choices() -> list[tuple[str, str]]:

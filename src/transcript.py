@@ -1,4 +1,4 @@
-"""YouTube URL parsing, title lookup, English Transcript extraction, and chunking."""
+"""YouTube URL parsing, title lookup, and timestamped English Transcript cue extraction."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import Request, urlopen
 
-from src.models import SourceVideo, TimedSegment, TranscriptCue
+from src.models import TimedSegment, TranscriptCue
 
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _YOUTUBE_HOSTS = {
@@ -23,7 +23,6 @@ _YOUTUBE_HOSTS = {
 }
 _PATH_PREFIXES = ("shorts", "embed", "live", "v")
 _NOISE_CUE_RE = re.compile(r"\[(?:music|applause|laughter|cheering|silence)\]", re.IGNORECASE)
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 DEFAULT_ENGLISH_LANGUAGES: tuple[str, ...] = ("en", "en-US", "en-GB")
 OEMBED_ENDPOINT = "https://www.youtube.com/oembed"
@@ -112,15 +111,6 @@ def _clean_cue_text(raw_text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def _normalize_transcript_snippets(snippets: Iterable[Any]) -> str:
-    parts: list[str] = []
-    for snippet in snippets:
-        cleaned = _clean_cue_text(_extract_snippet_text(snippet))
-        if cleaned:
-            parts.append(cleaned)
-    return re.sub(r"\s+", " ", " ".join(parts)).strip()
-
-
 def _normalize_transcript_cues(snippets: Iterable[Any]) -> list[TranscriptCue]:
     cues: list[TranscriptCue] = []
     for snippet in snippets:
@@ -182,90 +172,6 @@ def _fetch_raw_snippets(
 
     raise TranscriptExtractionError(
         "Unsupported youtube-transcript-api interface: expected 'fetch' (v1+) or 'get_transcript' (legacy)."
-    )
-
-
-def fetch_transcript_text(
-    video_id: str,
-    *,
-    languages: tuple[str, ...] = DEFAULT_ENGLISH_LANGUAGES,
-    api_cls: Any = None,
-) -> str:
-    """Fetch and normalize the English Transcript for a Source Video ID."""
-    if api_cls is None:
-        from youtube_transcript_api import YouTubeTranscriptApi  # local import keeps startup fast
-
-        api_cls = YouTubeTranscriptApi
-
-    try:
-        snippets = _fetch_raw_snippets(video_id, languages, api_cls)
-    except TranscriptExtractionError:
-        raise
-    except Exception as exc:
-        raise TranscriptExtractionError(
-            f"Failed to fetch English transcript for video '{video_id}': {exc}"
-        ) from exc
-
-    text = _normalize_transcript_snippets(snippets)
-    if not text:
-        raise TranscriptExtractionError(f"English transcript for video '{video_id}' is empty.")
-    return text
-
-
-def _pack_units(
-    units: Iterable[str],
-    max_chars: int,
-    *,
-    on_oversized: Callable[[str], list[str]],
-) -> list[str]:
-    """Greedily pack text units into bounded chunks, delegating oversized items."""
-    packed: list[str] = []
-    current = ""
-    for unit in units:
-        if len(unit) > max_chars:
-            if current:
-                packed.append(current)
-                current = ""
-            packed.extend(on_oversized(unit))
-            continue
-
-        candidate = f"{current} {unit}" if current else unit
-        if len(candidate) <= max_chars:
-            current = candidate
-        else:
-            if current:
-                packed.append(current)
-            current = unit
-
-    if current:
-        packed.append(current)
-    return packed
-
-
-def _hard_split(word: str, max_chars: int) -> list[str]:
-    return [word[i : i + max_chars] for i in range(0, len(word), max_chars)]
-
-
-def chunk_transcript(text: str, max_chars: int = 6000) -> list[str]:
-    """Split a Transcript into sentence-boundary-aligned Transcript Chunks."""
-    if max_chars <= 0:
-        raise ValueError("max_chars must be a positive integer.")
-
-    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
-    if not cleaned:
-        return []
-    if len(cleaned) <= max_chars:
-        return [cleaned]
-
-    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(cleaned) if s.strip()]
-    return _pack_units(
-        sentences,
-        max_chars,
-        on_oversized=lambda sentence: _pack_units(
-            sentence.split(),
-            max_chars,
-            on_oversized=lambda word: _hard_split(word, max_chars),
-        ),
     )
 
 
@@ -386,23 +292,3 @@ def group_cues_into_segments(
             )
         )
     return segments
-
-
-def load_source_video(
-    url: str,
-    *,
-    languages: tuple[str, ...] = DEFAULT_ENGLISH_LANGUAGES,
-    api_cls: Any = None,
-    http_get_json: Callable[[str, float], dict[str, Any]] | None = None,
-) -> SourceVideo:
-    """Extract video ID, title, and English Transcript for any YouTube URL."""
-    video_id = extract_video_id(url)
-    title = fetch_video_title(video_id, http_get_json=http_get_json)
-    transcript = fetch_transcript_text(video_id, languages=languages, api_cls=api_cls)
-    canonical_url = f"https://www.youtube.com/watch?v={video_id}"
-    return SourceVideo(
-        video_id=video_id,
-        title=title,
-        transcript=transcript,
-        url=canonical_url,
-    )

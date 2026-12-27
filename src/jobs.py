@@ -286,7 +286,6 @@ class DownloadJobManager:
             url=req.url,
             provider=req.provider,
             style=req.style,
-            tts_engine=req.tts_engine,
             voice=req.voice or None,
             rate=req.rate,
             start_time=0.0,

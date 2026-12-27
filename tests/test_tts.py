@@ -11,15 +11,13 @@ from src.models import (
     DEFAULT_GEMINI_VOICE_ID,
     DEFAULT_VOICE_ID,
     GEMINI_VOICE_PRESETS,
-    TTSEngine,
     VOICE_PRESETS,
 )
 from src.tts import (
-    build_output_paths,
     format_speech_rate,
     reset_tts_runtime_state,
     resolve_voice,
-    save_dubbing_output,
+    slugify_filename,
     synthesize_speech,
     synthesize_speech_gemini,
 )
@@ -53,15 +51,14 @@ def test_voice_presets_contain_only_google_ai_studio_voices() -> None:
     assert DEFAULT_VOICE_ID == DEFAULT_GEMINI_VOICE_ID == "Charon"
     assert set(VOICE_PRESETS.keys()) == {"Charon", "Orus", "Puck", "Kore", "Aoede"}
     assert set(VOICE_PRESETS.keys()) == set(GEMINI_VOICE_PRESETS.keys())
-    assert all(p.engine == TTSEngine.GEMINI for p in VOICE_PRESETS.values())
 
 
-def test_resolve_voice_preserves_gender_for_legacy_names() -> None:
+def test_resolve_voice_maps_unknown_voices_to_default() -> None:
     assert resolve_voice("Kore") == "Kore"
-    assert resolve_voice("ar-EG-SalmaNeural") == "Kore"
-    assert resolve_voice("ar-SA-ZariyahNeural") == "Kore"
-    assert resolve_voice("ar-EG-ShakirNeural") == "Charon"
-    assert resolve_voice("unknown-voice") == "Charon"
+    assert resolve_voice("Aoede") == "Aoede"
+    assert resolve_voice("ar-EG-SalmaNeural") == DEFAULT_GEMINI_VOICE_ID
+    assert resolve_voice("ar-EG-ShakirNeural") == DEFAULT_GEMINI_VOICE_ID
+    assert resolve_voice("unknown-voice") == DEFAULT_GEMINI_VOICE_ID
 
 
 def test_synthesize_speech_gemini_encodes_pcm_and_sets_ar_eg_language(tmp_path: Path) -> None:
@@ -128,7 +125,6 @@ def test_synthesize_speech_gemini_rotates_to_second_key_on_daily_quota_and_cools
             "اختبار التبديل بين مفاتيح Google AI Studio.",
             tmp_path / "rot1.mp3",
             voice="Charon",
-            tts_engine=TTSEngine.GEMINI,
             gemini_clients=clients,
             result_meta=meta,
         )
@@ -143,7 +139,6 @@ def test_synthesize_speech_gemini_rotates_to_second_key_on_daily_quota_and_cools
             "تاني جملة على نفس المفتاح.",
             tmp_path / "rot2.mp3",
             voice="Charon",
-            tts_engine=TTSEngine.GEMINI,
             gemini_clients=clients,
         )
         assert len(key1_calls) == 2
@@ -276,60 +271,11 @@ def test_synthesize_speech_gemini_retries_transient_429(tmp_path: Path) -> None:
         reset_tts_runtime_state()
 
 
-def test_build_output_paths_creates_windows_safe_names_with_title_and_id(tmp_path: Path) -> None:
-    txt_path, mp3_path = build_output_paths(
-        title='How AI Agents Work: MCP / RAG? <2026> "Deep Dive" | Part *1*',
-        video_id="dQw4w9WgXcQ",
-        output_dir=tmp_path,
-    )
-    assert txt_path.parent == tmp_path
-    assert mp3_path.parent == tmp_path
-    assert txt_path.suffix == ".txt"
-    assert mp3_path.suffix == ".mp3"
-    assert txt_path.stem == mp3_path.stem
-    assert txt_path.stem.endswith("_dQw4w9WgXcQ")
+def test_slugify_filename_creates_windows_safe_stems() -> None:
+    stem = slugify_filename('How AI Agents Work: MCP / RAG? <2026> "Deep Dive" | Part *1*')
+    assert stem
     for illegal in '<>:"/\\|?*':
-        assert illegal not in txt_path.name
-
-
-def test_build_output_paths_avoids_duplicate_id_when_title_equals_id(tmp_path: Path) -> None:
-    txt_path, _ = build_output_paths(title="dQw4w9WgXcQ", video_id="dQw4w9WgXcQ", output_dir=tmp_path)
-    assert txt_path.stem == "dQw4w9WgXcQ"
-
-
-def test_save_dubbing_output_writes_txt_and_audio(tmp_path: Path) -> None:
-    fake_pcm = b"\x02\x00" * 2400
-
-    class StubModels:
-        def generate_content(self, **kwargs):
-            part = SimpleNamespace(inline_data=SimpleNamespace(data=fake_pcm))
-            cand = SimpleNamespace(content=SimpleNamespace(parts=[part]))
-            return SimpleNamespace(candidates=[cand])
-
-    txt_path, audio_path = save_dubbing_output(
-        script_text="أهلاً بكم، النهارده هنتكلم عن MCP و AI Agents.",
-        title="MCP Deep Dive",
-        video_id="abc123XYZ89",
-        output_dir=tmp_path,
-        voice="Charon",
-        rate=10,
-        gemini_client=SimpleNamespace(models=StubModels()),
-    )
-    assert txt_path.exists()
-    assert audio_path.exists() and audio_path.stat().st_size > 0
-    assert txt_path.read_text(encoding="utf-8") == "أهلاً بكم، النهارده هنتكلم عن MCP و AI Agents."
-
-
-def test_save_dubbing_output_leaves_no_orphan_txt_when_rate_invalid(tmp_path: Path) -> None:
-    with pytest.raises(ValueError):
-        save_dubbing_output(
-            script_text="نص عربي سليم.",
-            title="Should Not Write",
-            video_id="dQw4w9WgXcQ",
-            output_dir=tmp_path,
-            rate="+99%",
-        )
-    assert list(tmp_path.iterdir()) == []
+        assert illegal not in stem
 
 
 def test_synthesize_speech_rejects_empty_text(tmp_path: Path) -> None:

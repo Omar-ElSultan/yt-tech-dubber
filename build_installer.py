@@ -1,4 +1,4 @@
-"""Build the full Windows setup installer: dist/OmarElSultanDubber-v2.1-Setup.exe."""
+"""Build the full Windows setup installer: dist/OmarElSultanDubber-v2.2-Setup.exe."""
 
 from __future__ import annotations
 
@@ -8,22 +8,97 @@ import subprocess
 import sys
 from pathlib import Path
 
-from build_release import (
-    EXCLUDED_MODULES,
-    FORBIDDEN_SECRET_PREFIXES,
-    HIDDEN_IMPORTS,
-    ICON_PATH,
-    REPO_ROOT,
-    generate_app_icon,
-)
-
+REPO_ROOT = Path(__file__).resolve().parent
 APP_NAME = "Omar ElSultan dubber"
 APP_VERSION = "2.2.0"
 DIST_ROOT = REPO_ROOT / "dist"
 BUILD_ROOT = REPO_ROOT / "build"
 APP_DIST_DIR = DIST_ROOT / APP_NAME
+ICON_PATH = REPO_ROOT / "assets" / "app_icon.ico"
 ISS_PATH = REPO_ROOT / "installer" / "OmarElSultanDubber.iss"
 SETUP_EXE_PATH = DIST_ROOT / "OmarElSultanDubber-v2.2-Setup.exe"
+
+FORBIDDEN_SECRET_PREFIXES: tuple[str, ...] = (
+    "AQ.Ab8",
+    "AIza",
+    "gsk_",
+    "sk-proj-",
+    "sk-or-v1-",
+    "nvapi-",
+    "fai_",
+    "enc:dpapi:",
+    "enc:fernet:",
+)
+
+EXCLUDED_MODULES: tuple[str, ...] = (
+    "gradio",
+    "gradio_client",
+    "pandas",
+    "PIL",
+    "pytest",
+    "tkinter",
+    "matplotlib",
+    "scipy",
+    "huggingface_hub",
+    "IPython",
+    "edge_tts",
+    "openai",
+)
+
+HIDDEN_IMPORTS: tuple[str, ...] = (
+    "uvicorn.logging",
+    "uvicorn.loops.auto",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.protocols.websockets.auto",
+    "uvicorn.lifespan.on",
+    "email.mime.text",
+    "email.mime.multipart",
+    "webview.platforms.edgechromium",
+    "cryptography.fernet",
+    "src.secrets_store",
+    "src.diagnostics",
+    "ctypes.wintypes",
+    "winreg",
+    "certifi",
+)
+
+
+def generate_app_icon(icon_path: Path) -> Path:
+    """Create a crisp multi-size unslop studio icon (#111110 rounded square + #D97706 mic glyph)."""
+    from PIL import Image, ImageDraw
+
+    icon_path.parent.mkdir(parents=True, exist_ok=True)
+    size = 256
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    # Matte warm-charcoal tile with subtle hairline border
+    draw.rounded_rectangle(
+        [(8, 8), (size - 8, size - 8)],
+        radius=52,
+        fill=(17, 17, 16, 255),
+        outline=(58, 57, 52, 255),
+        width=6,
+    )
+
+    amber = (217, 119, 6, 255)
+    # Microphone capsule
+    draw.rounded_rectangle([(96, 50), (160, 146)], radius=32, fill=amber)
+    # Inner subtle cutout bars for broadcast feel
+    draw.rounded_rectangle([(112, 74), (144, 82)], radius=4, fill=(17, 17, 16, 255))
+    draw.rounded_rectangle([(112, 96), (144, 104)], radius=4, fill=(17, 17, 16, 255))
+    # Stand cradle arc
+    draw.arc([(72, 92), (184, 180)], start=0, end=180, fill=amber, width=14)
+    # Stem & base
+    draw.line([(128, 176), (128, 208)], fill=amber, width=14)
+    draw.rounded_rectangle([(96, 202), (160, 214)], radius=6, fill=amber)
+
+    img.save(
+        icon_path,
+        format="ICO",
+        sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+    )
+    return icon_path
 
 QUICKSTART_AR = """Omar ElSultan dubber v2.2 — نسخة Google AI Studio
 
@@ -96,17 +171,9 @@ def run_pyinstaller(icon_path: Path) -> None:
         "--specpath",
         str(BUILD_ROOT),
     ]
-    for mod in (
-        *HIDDEN_IMPORTS,
-        "winreg",
-        "certifi",
-        "ctypes.wintypes",
-        "cryptography.fernet",
-        "src.secrets_store",
-        "src.diagnostics",
-    ):
+    for mod in HIDDEN_IMPORTS:
         cmd.extend(["--hidden-import", mod])
-    for excl in (*EXCLUDED_MODULES, "edge_tts", "openai"):
+    for excl in EXCLUDED_MODULES:
         cmd.extend(["--exclude-module", excl])
     cmd.append(str(REPO_ROOT / "desktop_app.py"))
 
@@ -165,7 +232,7 @@ def audit_no_secrets(folder: Path) -> None:
             raise RuntimeError(f"SECRET LEAK BLOCKED: found secret file in {path}")
         if path.suffix.lower() in text_exts or path.name == ".env.example":
             content = path.read_text(encoding="utf-8", errors="ignore")
-            for prefix in (*FORBIDDEN_SECRET_PREFIXES, "enc:dpapi:", "enc:fernet:"):
+            for prefix in FORBIDDEN_SECRET_PREFIXES:
                 if prefix in content:
                     raise RuntimeError(f"SECRET LEAK BLOCKED: found '{prefix}' in {path}")
     print("[build_installer] Secret-leak audit passed (zero .env files or private keys).")

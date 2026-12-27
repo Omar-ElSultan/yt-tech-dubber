@@ -66,10 +66,6 @@ class RouterConfig:
     gemini_api_keys: tuple[str, ...] = ()
     gemini_model: str = DEFAULT_GEMINI_MODEL
 
-    @property
-    def gemini_api_key(self) -> str:
-        return self.gemini_api_keys[0] if self.gemini_api_keys else ""
-
     @classmethod
     def from_env(
         cls,
@@ -202,17 +198,6 @@ class GeminiProvider:
         raise ProviderError(f"Gemini request failed on {self.name}.")
 
 
-def build_providers_from_config(config: RouterConfig) -> dict[str, LLMProvider]:
-    """Instantiate configured Google AI Studio provider slots."""
-    return config.build_providers()
-
-
-def _normalize_provider_name(provider: ProviderName | str) -> str:
-    if isinstance(provider, ProviderName):
-        return provider.value
-    return str(provider).strip().lower()
-
-
 class LLMRouter:
     """Routes prompts across configured Google AI Studio API keys with automatic rotation."""
 
@@ -244,16 +229,10 @@ class LLMRouter:
 
     def resolve_chain(
         self,
-        preferred_provider: ProviderName | str = ProviderName.GEMINI,
         *,
         demoted_providers: Iterable[str] = (),
     ) -> list[str]:
-        pref = _normalize_provider_name(preferred_provider)
         chain = list(self.available_providers)
-        if pref and pref not in (ProviderName.AUTO.value, ProviderName.GEMINI.value) and pref in chain:
-            chain.remove(pref)
-            chain.insert(0, pref)
-
         demoted = [name for name in demoted_providers if name in chain]
         if demoted:
             healthy = [name for name in chain if name not in demoted]
@@ -265,11 +244,9 @@ class LLMRouter:
         system_prompt: str,
         user_prompt: str,
         *,
-        preferred_provider: ProviderName | str = ProviderName.GEMINI,
         demoted_providers: Iterable[str] = (),
     ) -> TranslationResult:
-        pref = _normalize_provider_name(preferred_provider)
-        chain = self.resolve_chain(pref, demoted_providers=demoted_providers)
+        chain = self.resolve_chain(demoted_providers=demoted_providers)
         failures: list[ProviderFailure] = []
 
         if not chain:
@@ -308,5 +285,5 @@ class LLMRouter:
                 )
 
         err = AllProvidersFailedError(failures)
-        log_issue("llm_router", str(err), exc=err, context={"preferred": pref})
+        log_issue("llm_router", str(err), exc=err)
         raise err

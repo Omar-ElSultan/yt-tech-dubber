@@ -4,22 +4,18 @@ from __future__ import annotations
 
 import pytest
 
-from src.models import ArabicStyle, DubbingMode
-from src.prompts import build_synthesis_prompts, build_translation_prompts
+from src.models import ArabicStyle
+from src.prompts import build_live_segment_prompts
 from src.sanitizer import sanitize_for_tts
 
 
-@pytest.mark.parametrize("mode", [DubbingMode.FULL, DubbingMode.SUMMARY])
 @pytest.mark.parametrize("style", [ArabicStyle.EGYPTIAN, ArabicStyle.MSA])
-def test_system_prompt_enforces_all_non_negotiable_rules(
-    mode: DubbingMode, style: ArabicStyle
-) -> None:
-    system_prompt, user_prompt = build_translation_prompts(
-        chunk="We connect an AI Agent to GitHub and Docker using MCP.",
-        mode=mode,
+def test_system_prompt_enforces_all_non_negotiable_rules(style: ArabicStyle) -> None:
+    system_prompt, user_prompt = build_live_segment_prompts(
+        segment_text="We connect an AI Agent to GitHub and Docker using MCP.",
         style=style,
-        chunk_index=1,
-        total_chunks=3,
+        duration_sec=20.0,
+        previous_context="Earlier we set up the CLI workflow.",
     )
 
     for term in (
@@ -42,29 +38,18 @@ def test_system_prompt_enforces_all_non_negotiable_rules(
     assert "punctuation" in system_prompt.lower()
     assert "PLAIN TEXT ONLY" in system_prompt
     assert "Markdown" in system_prompt
-    assert "1" in user_prompt and "3" in user_prompt
+    assert "20.0 seconds" in system_prompt
+    assert "Earlier we set up the CLI workflow." in user_prompt
     assert "We connect an AI Agent to GitHub and Docker using MCP." in user_prompt
 
 
-def test_style_and_mode_instructions_differ_meaningfully() -> None:
-    eg_sys, _ = build_translation_prompts("Test.", DubbingMode.FULL, ArabicStyle.EGYPTIAN)
-    msa_sys, _ = build_translation_prompts("Test.", DubbingMode.FULL, ArabicStyle.MSA)
-    sum_sys, _ = build_translation_prompts("Test.", DubbingMode.SUMMARY, ArabicStyle.EGYPTIAN)
+def test_style_instructions_differ_meaningfully() -> None:
+    eg_sys, _ = build_live_segment_prompts("Test.", ArabicStyle.EGYPTIAN, duration_sec=15.0)
+    msa_sys, _ = build_live_segment_prompts("Test.", ArabicStyle.MSA, duration_sec=15.0)
 
     assert "Egyptian" in eg_sys or "مصرية" in eg_sys
     assert "Modern Standard Arabic" in msa_sys or "فصحى" in msa_sys
     assert eg_sys != msa_sys
-    assert sum_sys != eg_sys
-
-
-def test_synthesis_prompts_enforce_plain_text_rules() -> None:
-    sys_prompt, usr_prompt = build_synthesis_prompts(
-        chunk_summaries=["ملخص الجزء الأول عن MCP.", "ملخص الجزء الثاني عن RAG."],
-        style=ArabicStyle.EGYPTIAN,
-    )
-    assert "PLAIN TEXT ONLY" in sys_prompt
-    assert "ملخص الجزء الأول عن MCP." in usr_prompt
-    assert "ملخص الجزء الثاني عن RAG." in usr_prompt
 
 
 def test_sanitizer_strips_markdown_while_preserving_tech_terms_and_arabic() -> None:

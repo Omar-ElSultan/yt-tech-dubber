@@ -25,7 +25,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 from src.dependencies import DependencyManager
 from src.diagnostics import log_event, log_issue, read_recent_logs, redact_secrets
@@ -45,7 +45,6 @@ from src.models import (
     ExportKind,
     OutputFormat,
     ProviderName,
-    TTSEngine,
     TranscriptCue,
     VideoProbeInfo,
 )
@@ -108,24 +107,14 @@ class CuePayload(BaseModel):
 
 class CreateSessionPayload(BaseModel):
     url: str = Field(..., min_length=3)
-    provider: ProviderName = ProviderName.GEMINI
+    provider: str | None = None
     style: ArabicStyle = ArabicStyle.EGYPTIAN
-    tts_engine: TTSEngine = TTSEngine.GEMINI
+    tts_engine: str | None = None
     voice: str = ""
     rate: int | str = DEFAULT_SPEECH_RATE
     start_time: float = Field(default=0.0, ge=0.0)
     title: str | None = None
     cues: list[CuePayload] | None = None
-
-    @field_validator("provider", mode="before")
-    @classmethod
-    def _coerce_provider(cls, _val: Any) -> ProviderName:
-        return ProviderName.GEMINI
-
-    @field_validator("tts_engine", mode="before")
-    @classmethod
-    def _coerce_tts_engine(cls, _val: Any) -> TTSEngine:
-        return TTSEngine.GEMINI
 
 
 class ProbePayload(BaseModel):
@@ -140,21 +129,11 @@ class DownloadMergeJobPayload(BaseModel):
     audio_mix_mode: AudioMixMode = AudioMixMode.VOICEOVER_DUCK
     duck_volume_pct: int = Field(default=12, ge=0, le=100)
     embed_subtitles: bool = True
-    provider: ProviderName = ProviderName.GEMINI
+    provider: str | None = None
     style: ArabicStyle = ArabicStyle.EGYPTIAN
-    tts_engine: TTSEngine = TTSEngine.GEMINI
+    tts_engine: str | None = None
     voice: str = ""
     rate: int | str = DEFAULT_SPEECH_RATE
-
-    @field_validator("provider", mode="before")
-    @classmethod
-    def _coerce_provider(cls, _val: Any) -> ProviderName:
-        return ProviderName.GEMINI
-
-    @field_validator("tts_engine", mode="before")
-    @classmethod
-    def _coerce_tts_engine(cls, _val: Any) -> TTSEngine:
-        return TTSEngine.GEMINI
 
 
 class SystemConfigPayload(BaseModel):
@@ -685,9 +664,8 @@ def create_live_app(
             session = await asyncio.to_thread(
                 session_manager.create_or_get_session,
                 url=payload.url,
-                provider=payload.provider,
+                provider=ProviderName.GEMINI,
                 style=payload.style,
-                tts_engine=payload.tts_engine,
                 voice=payload.voice or None,
                 rate=payload.rate,
                 start_time=payload.start_time,
@@ -837,9 +815,8 @@ def create_live_app(
             audio_mix_mode=payload.audio_mix_mode,
             duck_volume_pct=payload.duck_volume_pct,
             embed_subtitles=payload.embed_subtitles,
-            provider=payload.provider,
+            provider=ProviderName.GEMINI,
             style=payload.style,
-            tts_engine=payload.tts_engine,
             voice=payload.voice or default_voice_for_env(),
             rate=payload.rate,
             output_dir=_current_output_dir(),

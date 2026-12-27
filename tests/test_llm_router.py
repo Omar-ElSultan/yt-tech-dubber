@@ -15,7 +15,6 @@ from src.llm_router import (
     ProviderError,
     ProviderRateLimitError,
     RouterConfig,
-    build_providers_from_config,
 )
 from src.models import ProviderName
 from tests.conftest import FakeProvider
@@ -31,12 +30,11 @@ def test_router_config_from_env_reads_multiple_google_ai_studio_keys() -> None:
     cfg = RouterConfig.from_env(env=env, load_dotenv_file=False)
 
     assert cfg.gemini_api_keys == ("key-one", "key-two", "key-three", "key-four")
-    assert cfg.gemini_api_key == "key-one"
     assert cfg.configured_providers() == [ProviderName.GEMINI]
     assert cfg.configured_key_count() == 4
     assert cfg.gemini_model == DEFAULT_GEMINI_MODEL
 
-    providers = build_providers_from_config(cfg)
+    providers = cfg.build_providers()
     assert list(providers.keys()) == ["gemini", "gemini_key2", "gemini_key3", "gemini_key4"]
     assert all(isinstance(p, GeminiProvider) for p in providers.values())
 
@@ -46,7 +44,7 @@ def test_llm_router_from_env_raises_clear_setup_error_when_zero_keys_configured(
     assert router.available_providers == []
 
     with pytest.raises(AllProvidersFailedError) as exc_info:
-        router.generate("sys", "usr", preferred_provider=ProviderName.GEMINI)
+        router.generate("sys", "usr")
 
     assert "Google AI Studio" in str(exc_info.value)
 
@@ -118,7 +116,7 @@ def test_router_rotates_across_multiple_gemini_keys_on_429() -> None:
 
     router = LLMRouter(providers={"gemini": key1, "gemini_key2": key2, "gemini_key3": key3})
 
-    result = router.generate("sys", "usr", preferred_provider=ProviderName.GEMINI)
+    result = router.generate("sys", "usr")
     assert result.provider == "gemini_key2"
     assert result.text == "أهلاً بكم في شرح MCP و AI Agents."
     assert len(result.failures) == 1
@@ -132,7 +130,7 @@ def test_router_demotes_rate_limited_key_and_aggregates_all_failures() -> None:
     key2 = FakeProvider("gemini_key2", DEFAULT_GEMINI_MODEL, ["from key2"])
     router = LLMRouter(providers={"gemini": key1, "gemini_key2": key2})
 
-    assert router.resolve_chain(ProviderName.GEMINI, demoted_providers=["gemini"]) == [
+    assert router.resolve_chain(demoted_providers=["gemini"]) == [
         "gemini_key2",
         "gemini",
     ]

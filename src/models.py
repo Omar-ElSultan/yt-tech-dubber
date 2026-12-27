@@ -1,23 +1,16 @@
 """Core domain models for yt-tech-dubber.
 
 Vocabulary follows GLOSSARY.md:
-SourceVideo, DubbingMode, ArabicStyle, ProviderName, TTSEngine, VoicePreset,
-PipelineStage, ProviderFailure, TranslationResult, ProgressUpdate,
-DubbingRequest, DubbingOutput.
+SourceVideo, ArabicStyle, ProviderName, VoicePreset, ProviderFailure,
+TranslationResult, TranscriptCue, TimedSegment, DubbedSegment,
+DownloadMergeRequest, VideoProbeInfo.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-
-
-class DubbingMode(str, Enum):
-    """Editorial transformation applied to a Transcript."""
-
-    FULL = "full"
-    SUMMARY = "summary"
 
 
 class ArabicStyle(str, Enum):
@@ -30,25 +23,7 @@ class ArabicStyle(str, Enum):
 class ProviderName(str, Enum):
     """Supported AI Provider identifiers (Google AI Studio only)."""
 
-    AUTO = "auto"
     GEMINI = "gemini"
-
-
-class TTSEngine(str, Enum):
-    """Speech synthesis engine selection (Google AI Studio Gemini Native TTS only)."""
-
-    AUTO = "auto"
-    GEMINI = "gemini"
-
-
-class PipelineStage(str, Enum):
-    """Lifecycle stage emitted by the dubbing pipeline."""
-
-    IDLE = "idle"
-    FETCHING = "fetching"
-    TRANSLATING = "translating"
-    SYNTHESIZING = "synthesizing"
-    DONE = "done"
 
 
 @dataclass(frozen=True)
@@ -57,7 +32,6 @@ class VoicePreset:
 
     voice_id: str
     label: str
-    engine: TTSEngine = TTSEngine.GEMINI
 
 
 DEFAULT_GEMINI_VOICE_ID = "Charon"
@@ -71,27 +45,22 @@ GEMINI_VOICE_PRESETS: dict[str, VoicePreset] = {
     "Charon": VoicePreset(
         voice_id="Charon",
         label="Gemini Studio — Charon (Egyptian/Arabic Male — Recommended)",
-        engine=TTSEngine.GEMINI,
     ),
     "Orus": VoicePreset(
         voice_id="Orus",
         label="Gemini Studio — Orus (Warm Male Narrator)",
-        engine=TTSEngine.GEMINI,
     ),
     "Puck": VoicePreset(
         voice_id="Puck",
         label="Gemini Studio — Puck (Energetic Male Podcaster)",
-        engine=TTSEngine.GEMINI,
     ),
     "Kore": VoicePreset(
         voice_id="Kore",
         label="Gemini Studio — Kore (Clear Female Host)",
-        engine=TTSEngine.GEMINI,
     ),
     "Aoede": VoicePreset(
         voice_id="Aoede",
         label="Gemini Studio — Aoede (Warm Female Narrator)",
-        engine=TTSEngine.GEMINI,
     ),
 }
 
@@ -125,42 +94,6 @@ class TranslationResult:
     provider: str
     model: str
     failures: tuple[ProviderFailure, ...] = ()
-
-
-@dataclass(frozen=True)
-class ProgressUpdate:
-    """Structured pipeline progress event shared by Gradio UI and CLI."""
-
-    stage: PipelineStage
-    message: str
-    progress: float  # 0.0 .. 1.0
-
-
-@dataclass(frozen=True)
-class DubbingRequest:
-    """User parameters for a dubbing run."""
-
-    url: str
-    provider: ProviderName = ProviderName.GEMINI
-    mode: DubbingMode = DubbingMode.FULL
-    style: ArabicStyle = ArabicStyle.EGYPTIAN
-    tts_engine: TTSEngine = TTSEngine.GEMINI
-    voice: str = DEFAULT_GEMINI_VOICE_ID
-    rate: int | str = DEFAULT_SPEECH_RATE
-    output_dir: Path = Path("outputs")
-    max_chunk_chars: int = 6000
-
-
-@dataclass(frozen=True)
-class DubbingOutput:
-    """Paired Dubbing Script (.txt) and synthesized audio (.mp3) saved to outputs/."""
-
-    source_video: SourceVideo
-    script_text: str
-    script_path: Path
-    audio_path: Path
-    providers_used: tuple[str, ...]
-    failures: tuple[ProviderFailure, ...] = field(default_factory=tuple)
 
 
 class SegmentStatus(str, Enum):
@@ -299,9 +232,8 @@ class DownloadMergeRequest:
     audio_mix_mode: AudioMixMode = AudioMixMode.VOICEOVER_DUCK
     duck_volume_pct: int = 12
     embed_subtitles: bool = True
-    provider: ProviderName = ProviderName.AUTO
+    provider: ProviderName = ProviderName.GEMINI
     style: ArabicStyle = ArabicStyle.EGYPTIAN
-    tts_engine: TTSEngine = TTSEngine.AUTO
     voice: str = DEFAULT_GEMINI_VOICE_ID
     rate: int | str = DEFAULT_SPEECH_RATE
     output_dir: Path = Path("outputs")

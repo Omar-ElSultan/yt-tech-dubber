@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from live_server import create_live_app
 from src.llm_router import LLMProvider, LLMRouter, ProviderRateLimitError
-from src.models import ArabicStyle, ProviderName, SegmentStatus, TTSEngine, TranscriptCue
+from src.models import ArabicStyle, ProviderName, SegmentStatus, TranscriptCue
 from src.prompts import build_live_segment_prompts
 from src.realtime import LiveSessionManager
 from src.transcript import fetch_transcript_cues, group_cues_into_segments
@@ -148,7 +148,6 @@ def test_live_session_dubs_caches_rotates_keys_and_reuses_disk_cache(tmp_path: P
             url="https://youtu.be/dQw4w9WgXcQ",
             provider=ProviderName.GEMINI,
             style=ArabicStyle.EGYPTIAN,
-            tts_engine=TTSEngine.GEMINI,
             voice="Charon",
             rate="+5%",
         )
@@ -163,7 +162,6 @@ def test_live_session_dubs_caches_rotates_keys_and_reuses_disk_cache(tmp_path: P
             url="https://youtu.be/dQw4w9WgXcQ",
             provider=ProviderName.GEMINI,
             style=ArabicStyle.EGYPTIAN,
-            tts_engine=TTSEngine.GEMINI,
             voice="Charon",
             rate="+5%",
         )
@@ -189,7 +187,6 @@ def test_live_session_dubs_caches_rotates_keys_and_reuses_disk_cache(tmp_path: P
                 url="https://youtu.be/dQw4w9WgXcQ",
                 provider=ProviderName.GEMINI,
                 style=ArabicStyle.EGYPTIAN,
-                tts_engine=TTSEngine.GEMINI,
                 voice="Charon",
                 rate="+5%",
             )
