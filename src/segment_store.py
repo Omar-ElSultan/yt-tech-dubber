@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
+import shutil
 import uuid
 import wave
+from collections.abc import Collection
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +18,8 @@ from typing import Any
 from src.models import DubbedSegment, TimedSegment
 
 SEGMENT_SCHEMA_VERSION = 2
+DEFAULT_CACHE_MAX_GB = 2.0
+_BYTES_PER_GB = 1024**3
 _PCM_CHANNELS = 1
 _PCM_SAMPLE_WIDTH = 2
 
@@ -277,6 +282,7 @@ class SegmentStore:
             self.invalidate(seg.index)
             return None
 
+        _touch_dir_mtime(self.cache_dir)
         return DubbedSegment(
             index=seg.index,
             start=seg.start,
@@ -332,6 +338,7 @@ class SegmentStore:
             self._legacy_mp3_path(seg.index).unlink(missing_ok=True)
         except OSError:
             pass
+        _touch_dir_mtime(self.cache_dir)
 
         return DubbedSegment(
             index=seg.index,
@@ -343,3 +350,103 @@ class SegmentStore:
             audio_duration=audio_duration,
             provider=provider,
         )
+
+
+def _touch_dir_mtime(path: Path) -> None:
+    """Refresh directory mtime for LRU tracking without raising on transient OS errors."""
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def _norm_path(path: Path | str) -> str:
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def _dir_size_bytes(directory: Path) -> int:
+    total = 0
+    try:
+        for root_dir, _dirnames, filenames in os.walk(directory, followlinks=False):
+            root_path = Path(root_dir)
+            for fname in filenames:
+                fpath = root_path / fname
+                try:
+                    if not fpath.is_symlink():
+                        total += fpath.stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        return total
+    return total
+
+
+def get_cache_max_bytes() -> int:
+    """Read DUBBER_CACHE_MAX_GB from the environment and return the limit in bytes (default 2 GiB)."""
+    raw = (os.environ.get("DUBBER_CACHE_MAX_GB") or "").strip()
+    if not raw:
+        return int(DEFAULT_CACHE_MAX_GB * _BYTES_PER_GB)
+    try:
+        gb = float(raw)
+    except ValueError:
+        return int(DEFAULT_CACHE_MAX_GB * _BYTES_PER_GB)
+    if not math.isfinite(gb) or gb < 0.0:
+        return int(DEFAULT_CACHE_MAX_GB * _BYTES_PER_GB)
+    return int(gb * _BYTES_PER_GB)
+
+
+def evict_cache(
+    cache_root: Path | str,
+    *,
+    max_bytes: int | None = None,
+    protected_dirs: Collection[Path | str] = (),
+) -> int:
+    """Evict least-recently-used cache subdirectories by mtime until total size <= max_bytes.
+
+    Directories matching ``protected_dirs`` (active live sessions or jobs) are never deleted.
+    Returns the total number of bytes freed.
+    """
+    root = Path(cache_root)
+    if not root.exists() or not root.is_dir():
+        return 0
+
+    limit = get_cache_max_bytes() if max_bytes is None else max(0, int(max_bytes))
+    protected_norm = {_norm_path(p) for p in protected_dirs}
+
+    total_bytes = 0
+    evictable: list[tuple[float, str, Path, int]] = []
+
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            stat = entry.stat()
+        except OSError:
+            continue
+        size = _dir_size_bytes(entry)
+        total_bytes += size
+        if _norm_path(entry) not in protected_norm:
+            evictable.append((stat.st_mtime, entry.name, entry, size))
+
+    if total_bytes <= limit:
+        return 0
+
+    # Oldest directory mtime first (LRU), with name tie-breaker for deterministic eviction.
+    evictable.sort(key=lambda item: (item[0], item[1]))
+
+    bytes_freed = 0
+    for _mtime, _name, entry, size in evictable:
+        if total_bytes <= limit:
+            break
+        shutil.rmtree(entry, ignore_errors=True)
+        remaining = _dir_size_bytes(entry) if entry.exists() else 0
+        freed = max(0, size - remaining)
+        total_bytes -= freed
+        bytes_freed += freed
+
+    return bytes_freed

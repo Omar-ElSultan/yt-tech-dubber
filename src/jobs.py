@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import shutil
 import threading
 import time
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -18,12 +20,14 @@ from src.export_job import (
     EXPORT_WINDOW_PROFILE,
     ExportCancelledError,
     ExportJobRunner,
+    JOBS_DIR_NAME,
     JobManifest,
     NON_TERMINAL_STAGES,
     TMP_DIR_NAME,
     build_export_stem,
     deserialize_request,
     export_cache_dir,
+    load_manifest,
     save_manifest,
     scan_manifests,
     serialize_request,
@@ -51,7 +55,7 @@ from src.models import (
 )
 from src.realtime import DEFAULT_LIVE_CACHE_DIR, LiveSessionManager
 from src.secrets_store import get_gemini_api_keys
-from src.segment_store import SegmentStore
+from src.segment_store import SegmentStore, evict_cache
 from src.transcript import (
     extract_video_id,
     fetch_transcript_cues,
@@ -73,6 +77,33 @@ _VIDEO_EXTS = frozenset({".mp4", ".mkv", ".webm"})
 _AUDIO_EXTS = frozenset({".mp3", ".m4a", ".wav", ".opus"})
 _MAX_RETAINED_JOBS = 100
 DEFAULT_GEMINI_TTS_DAILY_LIMIT = 10
+DEFAULT_TERMINAL_JOB_TTL_S = 24 * 3600.0
+_RUNNING_JOB_STAGES: frozenset[JobStage] = frozenset(
+    {
+        JobStage.QUEUED,
+        JobStage.PROBING,
+        JobStage.DOWNLOADING,
+        JobStage.DUBBING,
+        JobStage.MERGING,
+    }
+)
+_TERMINAL_JOB_STAGES: frozenset[str] = frozenset(
+    {
+        JobStage.DONE.value,
+        JobStage.CANCELLED.value,
+        JobStage.ERROR.value,
+    }
+)
+
+
+@dataclass(frozen=True)
+class HygieneSweepReport:
+    """Summary of stale temp dirs, old terminal jobs, stray tmp files, and cache bytes swept."""
+
+    tmp_entries_removed: int = 0
+    job_dirs_removed: int = 0
+    stray_tmp_files_removed: int = 0
+    cache_bytes_freed: int = 0
 
 
 class JobCancelledError(ExportCancelledError):
@@ -748,6 +779,74 @@ class DownloadJobManager:
                 pass
         return snapshot
 
+    def active_job_ids(self) -> set[str]:
+        """Return job IDs for currently running (in-flight) export jobs."""
+        with self._lock:
+            return {
+                record.job_id
+                for record in self._jobs.values()
+                if record.stage in _RUNNING_JOB_STAGES
+            }
+
+    def active_cache_dirs(self, *, include_paused: bool = True) -> set[Path]:
+        """Return resolved SegmentStore cache dirs referenced by running or resumable jobs."""
+        protected: set[Path] = set()
+        with self._lock:
+            records = list(self._jobs.values())
+        for record in records:
+            is_running = record.stage in _RUNNING_JOB_STAGES
+            is_resumable = include_paused and (
+                record.stage == JobStage.PAUSED_QUOTA or record.resumable
+            )
+            if not (is_running or is_resumable):
+                continue
+            if record.request.export_kind == ExportKind.VIDEO_ONLY:
+                continue
+            cache_root = self._effective_cache_root(Path(record.request.output_dir))
+            resolved_voice = (record.request.voice or "").strip() or default_voice_for_env()
+            formatted_rate = format_speech_rate(record.request.rate)
+            protected.add(
+                export_cache_dir(
+                    cache_root,
+                    record.video_id,
+                    record.request.style,
+                    resolved_voice,
+                    formatted_rate,
+                ).resolve()
+            )
+        return protected
+
+    def is_session_referenced(self, session: Any) -> bool:
+        """Return True if any currently running export job references this session's video or cache."""
+        sess_video_id = getattr(session, "video_id", None)
+        sess_cache_dir = getattr(session, "cache_dir", None)
+        sess_cache_norm = (
+            os.path.normcase(str(Path(sess_cache_dir).resolve()))
+            if sess_cache_dir is not None
+            else None
+        )
+        with self._lock:
+            running = [
+                record for record in self._jobs.values() if record.stage in _RUNNING_JOB_STAGES
+            ]
+        for record in running:
+            if sess_video_id and record.video_id == sess_video_id:
+                return True
+            if sess_cache_norm and record.request.export_kind != ExportKind.VIDEO_ONLY:
+                cache_root = self._effective_cache_root(Path(record.request.output_dir))
+                resolved_voice = (record.request.voice or "").strip() or default_voice_for_env()
+                formatted_rate = format_speech_rate(record.request.rate)
+                job_cache = export_cache_dir(
+                    cache_root,
+                    record.video_id,
+                    record.request.style,
+                    resolved_voice,
+                    formatted_rate,
+                )
+                if os.path.normcase(str(job_cache.resolve())) == sess_cache_norm:
+                    return True
+        return False
+
     def close_all(self) -> None:
         with self._lock:
             for record in self._jobs.values():
@@ -756,6 +855,125 @@ class DownloadJobManager:
         for thread in threads:
             if thread.is_alive():
                 thread.join(timeout=3.5)
+
+
+def sweep_stale_artifacts(
+    output_dir: Path | str,
+    *,
+    cache_root: Path | str | None = None,
+    now: float | None = None,
+    max_terminal_job_age_s: float = DEFAULT_TERMINAL_JOB_TTL_S,
+    protected_cache_dirs: Collection[Path | str] = (),
+    active_job_ids: Collection[str] = (),
+    max_cache_bytes: int | None = None,
+) -> HygieneSweepReport:
+    """Clean startup temp artifacts, expired terminal job dirs (>24h), stray .*.tmp* files, and LRU cache."""
+    root = Path(output_dir)
+    current_time = time.time() if now is None else float(now)
+    use_fs_mtime_floor = (now is None) or (abs(current_time - time.time()) <= 3600.0)
+    active_ids = set(active_job_ids)
+
+    tmp_removed = 0
+    jobs_removed = 0
+    stray_removed = 0
+
+    if root.exists() and root.is_dir():
+        # 1. Remove stale _tmp/* entries (never touching currently active job IDs)
+        tmp_root = root / TMP_DIR_NAME
+        if tmp_root.exists() and tmp_root.is_dir() and not tmp_root.is_symlink():
+            try:
+                tmp_entries = list(tmp_root.iterdir())
+            except OSError:
+                tmp_entries = []
+            for entry in tmp_entries:
+                if entry.name in active_ids:
+                    continue
+                try:
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+                    if not entry.exists():
+                        tmp_removed += 1
+                except OSError:
+                    continue
+
+        # 2. Remove terminal _jobs/* directories older than max_terminal_job_age_s (default 24h)
+        jobs_root = root / JOBS_DIR_NAME
+        if jobs_root.exists() and jobs_root.is_dir() and not jobs_root.is_symlink():
+            try:
+                job_entries = list(jobs_root.iterdir())
+            except OSError:
+                job_entries = []
+            for entry in job_entries:
+                try:
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                if entry.name in active_ids:
+                    continue
+                mf_path = entry / "manifest.json"
+                manifest = load_manifest(mf_path) if mf_path.is_file() else None
+                if manifest is not None:
+                    if manifest.stage in NON_TERMINAL_STAGES:
+                        continue
+                    if manifest.stage not in _TERMINAL_JOB_STAGES:
+                        continue
+                    try:
+                        dir_mtime = entry.stat().st_mtime
+                        mf_mtime = mf_path.stat().st_mtime
+                    except OSError:
+                        continue
+                    effective_ts = (
+                        min(manifest.updated_at, dir_mtime, mf_mtime)
+                        if use_fs_mtime_floor
+                        else manifest.updated_at
+                    )
+                    if (current_time - effective_ts) > max_terminal_job_age_s:
+                        shutil.rmtree(entry, ignore_errors=True)
+                        if not entry.exists():
+                            jobs_removed += 1
+                else:
+                    try:
+                        dir_mtime = entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    if (current_time - dir_mtime) > max_terminal_job_age_s:
+                        shutil.rmtree(entry, ignore_errors=True)
+                        if not entry.exists():
+                            jobs_removed += 1
+
+        # 3. Remove stray .*.tmp* files directly inside output_dir
+        try:
+            root_entries = list(root.iterdir())
+        except OSError:
+            root_entries = []
+        for entry in root_entries:
+            try:
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if fnmatch.fnmatch(entry.name, ".*.tmp*"):
+                    entry.unlink(missing_ok=True)
+                    if not entry.exists():
+                        stray_removed += 1
+            except OSError:
+                continue
+
+    # 4. Evict LRU cache directories above size budget while protecting active sessions/jobs
+    resolved_cache_root = Path(cache_root) if cache_root is not None else (root / "_live_cache")
+    freed_bytes = evict_cache(
+        resolved_cache_root,
+        max_bytes=max_cache_bytes,
+        protected_dirs=protected_cache_dirs,
+    )
+
+    return HygieneSweepReport(
+        tmp_entries_removed=tmp_removed,
+        job_dirs_removed=jobs_removed,
+        stray_tmp_files_removed=stray_removed,
+        cache_bytes_freed=freed_bytes,
+    )
 
 
 def resolve_library_file(output_dir: Path | str, filename: str) -> Path:

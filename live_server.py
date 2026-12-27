@@ -37,6 +37,7 @@ from src.jobs import (
     delete_library_file,
     list_library_files,
     resolve_library_file,
+    sweep_stale_artifacts,
 )
 from src.llm_router import RouterConfig
 from src.models import (
@@ -420,6 +421,11 @@ def create_live_app(
     )
     if job_manager is not None:
         jobs.load_manifests_from_disk(initial_dir)
+    if (
+        hasattr(session_manager, "set_active_job_check")
+        and getattr(session_manager, "_active_job_check", None) is None
+    ):
+        session_manager.set_active_job_check(jobs.is_session_referenced)
     deps = dependency_manager or DependencyManager()
     config_lock = threading.Lock()
     state = {"output_dir": initial_dir}
@@ -430,7 +436,40 @@ def create_live_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        _current_output_dir().mkdir(parents=True, exist_ok=True)
+        out_dir = _current_output_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            protected_dirs = set()
+            if hasattr(session_manager, "active_cache_dirs"):
+                protected_dirs |= session_manager.active_cache_dirs()
+            if hasattr(jobs, "active_cache_dirs"):
+                protected_dirs |= jobs.active_cache_dirs(include_paused=True)
+            active_ids = jobs.active_job_ids() if hasattr(jobs, "active_job_ids") else set()
+            cache_root = getattr(session_manager, "_cache_root", None) or (out_dir / "_live_cache")
+            report = sweep_stale_artifacts(
+                out_dir,
+                cache_root=cache_root,
+                protected_cache_dirs=protected_dirs,
+                active_job_ids=active_ids,
+            )
+            if (
+                report.tmp_entries_removed
+                or report.job_dirs_removed
+                or report.stray_tmp_files_removed
+                or report.cache_bytes_freed
+            ):
+                log_event(
+                    "hygiene",
+                    "Startup hygiene sweep completed",
+                    extra={
+                        "tmp_entries_removed": report.tmp_entries_removed,
+                        "job_dirs_removed": report.job_dirs_removed,
+                        "stray_tmp_files_removed": report.stray_tmp_files_removed,
+                        "cache_bytes_freed": report.cache_bytes_freed,
+                    },
+                )
+        except Exception as exc:
+            log_issue("hygiene", f"Startup hygiene sweep failed: {exc}", exc=exc)
         yield
         deps.close()
         jobs.close_all()

@@ -43,6 +43,8 @@ from src.tts import (
 
 DEFAULT_LIVE_CACHE_DIR = Path("outputs") / "_live_cache"
 DEFAULT_LOOKAHEAD_SEGMENTS = 2
+DEFAULT_SESSION_IDLE_TIMEOUT_S = 600.0
+DEFAULT_SESSION_REAPER_INTERVAL_S = 60.0
 
 WINDOW_PROFILES: dict[str, dict[str, float | int]] = {
     "live": {"min_window_sec": 32.0, "max_window_sec": 48.0, "max_chars": 1100},
@@ -102,6 +104,7 @@ class LiveDubbingSession:
         gemini_tts_client: Any = None,
         gemini_tts_clients: Sequence[Any] | None = None,
         auto_fit_duration: bool = True,
+        on_access: Callable[[], None] | None = None,
     ) -> None:
         self.session_id = session_id
         self.video_id = video_id
@@ -119,6 +122,7 @@ class LiveDubbingSession:
             else _wrap_injected_tts_clients(gemini_tts_client, gemini_tts_clients)
         )
         self._auto_fit_duration = auto_fit_duration
+        self._on_access = on_access
 
         cache_fingerprint = hashlib.sha1(
             f"{video_id}|{self.window_profile}|{style.value}|{self.voice}|{self.rate}".encode("utf-8")
@@ -177,6 +181,11 @@ class LiveDubbingSession:
     @property
     def total_duration(self) -> float:
         return self.segments[-1].end if self.segments else 0.0
+
+    def _touch(self) -> None:
+        cb = self._on_access
+        if cb is not None:
+            cb()
 
     def _voice_lock_path(self) -> Path:
         return self.cache_dir / "voice_lock.json"
@@ -282,6 +291,7 @@ class LiveDubbingSession:
 
     def prefetch(self, start_index: int, count: int = DEFAULT_LOOKAHEAD_SEGMENTS + 1) -> list[int]:
         """Prioritize start_index and queue the next few segments for background buffering."""
+        self._touch()
         if not self.segments:
             return []
         clamped_start = max(0, min(start_index, len(self.segments) - 1))
@@ -303,6 +313,7 @@ class LiveDubbingSession:
         cancel_event: Any = None,
     ) -> DubbedSegment:
         """Block until segment `index` is dubbed and cached, while prefetching ahead."""
+        self._touch()
         if index < 0 or index >= len(self.segments):
             raise IndexError(f"Segment index {index} out of range (0..{len(self.segments) - 1}).")
 
@@ -319,6 +330,7 @@ class LiveDubbingSession:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for dubbed segment {index}.")
 
+        self._touch()
         with self._lock:
             if slot.status == SegmentStatus.READY and slot.result is not None:
                 return slot.result
@@ -326,6 +338,7 @@ class LiveDubbingSession:
 
     def status_snapshot(self) -> dict[str, Any]:
         """Return lightweight status for every segment in this session."""
+        self._touch()
         with self._lock:
             items = []
             ready_count = 0
@@ -487,7 +500,7 @@ class LiveDubbingSession:
 
 
 class LiveSessionManager:
-    """Creates, deduplicates, and looks up active LiveDubbingSession instances."""
+    """Creates, deduplicates, tracks last_access, and reaps idle LiveDubbingSession instances."""
 
     def __init__(
         self,
@@ -500,6 +513,10 @@ class LiveSessionManager:
         gemini_tts_clients: Sequence[Any] | None = None,
         cache_root: Path = DEFAULT_LIVE_CACHE_DIR,
         auto_fit_duration: bool = True,
+        idle_timeout_s: float = DEFAULT_SESSION_IDLE_TIMEOUT_S,
+        reaper_interval_s: float = DEFAULT_SESSION_REAPER_INTERVAL_S,
+        clock: Callable[[], float] = time.monotonic,
+        active_job_check: Callable[[LiveDubbingSession], bool] | None = None,
     ) -> None:
         self._gateway: GeminiGateway | None = (
             gateway
@@ -516,14 +533,128 @@ class LiveSessionManager:
         self._http_get_json = http_get_json
         self._cache_root = cache_root
         self._auto_fit_duration = auto_fit_duration
+        self._idle_timeout_s = max(0.0, float(idle_timeout_s))
+        self._reaper_interval_s = max(0.0, float(reaper_interval_s))
+        self._clock = clock
+        self._active_job_check = active_job_check
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._sessions: dict[str, LiveDubbingSession] = {}
         self._key_to_session_id: dict[tuple[str, str, str, str, str], str] = {}
+        self._last_access: dict[str, float] = {}
+        self._reaper_stop = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
 
     @property
     def gateway(self) -> GeminiGateway | None:
         return self._gateway
+
+    def set_active_job_check(
+        self, check: Callable[[LiveDubbingSession], bool] | None
+    ) -> None:
+        """Register a predicate returning True when a session is referenced by a running job."""
+        with self._lock:
+            self._active_job_check = check
+
+    def touch_session(self, session_id: str) -> None:
+        """Update last_access timestamp for an open session."""
+        with self._lock:
+            if session_id in self._sessions:
+                self._last_access[session_id] = float(self._clock())
+
+    def get_last_access(self, session_id: str) -> float | None:
+        """Return the last recorded access timestamp for session_id, or None."""
+        with self._lock:
+            return self._last_access.get(session_id)
+
+    def active_cache_dirs(self) -> set[Path]:
+        """Return resolved cache directories of all currently open live sessions."""
+        with self._lock:
+            return {session.cache_dir.resolve() for session in self._sessions.values()}
+
+    def _ensure_reaper_started_locked(self) -> None:
+        if self._reaper_interval_s <= 0.0:
+            return
+        if self._reaper_thread is not None and self._reaper_thread.is_alive():
+            return
+        stop_ev = threading.Event()
+        self._reaper_stop = stop_ev
+        thread = threading.Thread(
+            target=self._reaper_loop,
+            args=(stop_ev,),
+            name="live-session-reaper",
+            daemon=True,
+        )
+        self._reaper_thread = thread
+        thread.start()
+
+    def _reaper_loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.wait(timeout=self._reaper_interval_s):
+            try:
+                self.reap_idle_sessions()
+            except Exception as exc:
+                log_issue("realtime", f"Idle session reaper error: {exc}", exc=exc)
+
+    def reap_idle_sessions(self) -> list[str]:
+        """Close and remove sessions idle longer than idle_timeout_s unless referenced by a running job."""
+        now = float(self._clock())
+        with self._lock:
+            check = self._active_job_check
+            candidates = [
+                (sid, session)
+                for sid, session in self._sessions.items()
+                if (now - self._last_access.get(sid, now)) > self._idle_timeout_s
+            ]
+
+        if not candidates:
+            return []
+
+        eligible: list[tuple[str, LiveDubbingSession]] = []
+        for sid, session in candidates:
+            if check is not None:
+                try:
+                    if check(session):
+                        continue
+                except Exception as exc:
+                    log_issue(
+                        "realtime",
+                        f"Active job check failed for session {sid}: {exc}",
+                        exc=exc,
+                    )
+                    continue
+            eligible.append((sid, session))
+
+        if not eligible:
+            return []
+
+        recheck_now = float(self._clock())
+        to_close: list[LiveDubbingSession] = []
+        closed_ids: list[str] = []
+        with self._lock:
+            for sid, session in eligible:
+                if self._sessions.get(sid) is not session:
+                    continue
+                if (recheck_now - self._last_access.get(sid, recheck_now)) <= self._idle_timeout_s:
+                    continue
+                self._sessions.pop(sid, None)
+                self._last_access.pop(sid, None)
+                stale_keys = [k for k, v in self._key_to_session_id.items() if v == sid]
+                for k in stale_keys:
+                    self._key_to_session_id.pop(k, None)
+                to_close.append(session)
+                closed_ids.append(sid)
+
+        for session in to_close:
+            session.close()
+            log_event(
+                "realtime",
+                f"Reaped idle live session {session.session_id}",
+                extra={
+                    "video_id": session.video_id,
+                    "idle_timeout_s": self._idle_timeout_s,
+                },
+            )
+        return closed_ids
 
     def create_or_get_session(
         self,
@@ -550,13 +681,17 @@ class LiveSessionManager:
             formatted_rate,
         )
 
+        existing_session: LiveDubbingSession | None = None
         with self._lock:
             existing_id = self._key_to_session_id.get(dedup_key)
             if existing_id and existing_id in self._sessions:
-                session = self._sessions[existing_id]
-                start_idx = session.find_segment_index_for_time(start_time)
-                session.prefetch(start_idx)
-                return session
+                existing_session = self._sessions[existing_id]
+                self._last_access[existing_id] = float(self._clock())
+
+        if existing_session is not None:
+            start_idx = existing_session.find_segment_index_for_time(start_time)
+            existing_session.prefetch(start_idx)
+            return existing_session
 
         resolved_title = (title or "").strip() or fetch_video_title(
             video_id, http_get_json=self._http_get_json
@@ -591,6 +726,7 @@ class LiveSessionManager:
             cache_root=self._cache_root,
             gateway=self._gateway,
             auto_fit_duration=self._auto_fit_duration,
+            on_access=lambda sid=session_id: self.touch_session(sid),
         )
 
         duplicate_to_close: LiveDubbingSession | None = None
@@ -599,9 +735,12 @@ class LiveSessionManager:
             if existing_id and existing_id in self._sessions:
                 duplicate_to_close = session
                 session = self._sessions[existing_id]
+                self._last_access[existing_id] = float(self._clock())
             else:
                 self._sessions[session_id] = session
                 self._key_to_session_id[dedup_key] = session_id
+                self._last_access[session_id] = float(self._clock())
+                self._ensure_reaper_started_locked()
 
         if duplicate_to_close is not None:
             duplicate_to_close.close()
@@ -612,12 +751,21 @@ class LiveSessionManager:
 
     def get_session(self, session_id: str) -> LiveDubbingSession | None:
         with self._lock:
-            return self._sessions.get(session_id)
+            session = self._sessions.get(session_id)
+            if session is not None:
+                self._last_access[session_id] = float(self._clock())
+            return session
 
     def close_all(self) -> None:
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
             self._key_to_session_id.clear()
+            self._last_access.clear()
+            self._reaper_stop.set()
+            reaper = self._reaper_thread
+            self._reaper_thread = None
+        if reaper is not None and reaper.is_alive() and reaper is not threading.current_thread():
+            reaper.join(timeout=2.0)
         for session in sessions:
             session.close()
