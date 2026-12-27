@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Generic, Literal, Sequence, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from src.diagnostics import log_event, redact_secrets
+from src.diagnostics import log_event, log_json, redact_secrets
 from src.models import ProviderFailure
 from src.paths import get_user_data_dir
 from src.segment_store import atomic_write_text
@@ -731,6 +731,16 @@ class GeminiGateway:
                             latency_ms=latency_ms,
                             error_kind=None,
                         )
+                        log_json(
+                            "gemini_gateway",
+                            "request_ok",
+                            kind=kind,
+                            latency_ms=latency_ms,
+                            key_slot=slot.slot_id,
+                            model=model,
+                            error_kind=None,
+                            attempt=attempt_num + 1,
+                        )
                         return GatewayResult(
                             value=value,
                             key_slot=slot.slot_id,
@@ -751,6 +761,16 @@ class GeminiGateway:
                             ok=False,
                             latency_ms=latency_ms,
                             error_kind=classified.kind,
+                        )
+                        log_json(
+                            "gemini_gateway",
+                            "request_error",
+                            kind=kind,
+                            latency_ms=latency_ms,
+                            key_slot=slot.slot_id,
+                            model=model,
+                            error_kind=classified.kind.value,
+                            attempt=attempt_num + 1,
                         )
                         failures.append(
                             ProviderFailure(

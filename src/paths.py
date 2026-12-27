@@ -126,6 +126,11 @@ def get_issues_log_path() -> Path:
     return get_logs_dir() / "issues.log"
 
 
+def get_events_log_path() -> Path:
+    """Return the structured JSONL events log path."""
+    return get_logs_dir() / "events.jsonl"
+
+
 def configure_bundled_binaries() -> list[Path]:
     """Prepend managed and bundled bin/ directories to PATH and load the active .env file."""
     added: list[Path] = []

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from src.diagnostics import log_event, log_issue
+from src.diagnostics import log_event, log_issue, log_json
 from src.downloader import DownloadCancelledError, download_source_video
 from src.gemini_gateway import GatewayExhaustedError, GeminiGateway, UsageLedger
 from src.llm_router import AllProvidersFailedError, LLMRouter, ProviderRateLimitError
@@ -716,6 +716,30 @@ class ExportJobRunner:
         dl_thread_ref: threading.Thread | None = None
         started_at = time.monotonic()
         manifest.error = None
+        last_logged_stage: list[str | None] = [None]
+
+        def _emit_stage_log(stage_val: str, **extra_fields: Any) -> None:
+            with _MANIFEST_IO_LOCK:
+                prev_stage = last_logged_stage[0]
+                if prev_stage == stage_val and not extra_fields:
+                    return
+                last_logged_stage[0] = stage_val
+                progress_snap = round(float(manifest.progress), 3)
+                done_snap = len(manifest.segments_done)
+                total_snap = int(manifest.segments_total)
+            log_json(
+                "export_job",
+                "stage_transition",
+                job_id=manifest.job_id,
+                video_id=video_id,
+                stage=stage_val,
+                previous_stage=prev_stage,
+                export_kind=req.export_kind.value,
+                progress=progress_snap,
+                segments_done=done_snap,
+                segments_total=total_snap,
+                **extra_fields,
+            )
 
         def _notify(
             stage: JobStage | None,
@@ -726,15 +750,20 @@ class ExportJobRunner:
         ) -> None:
             if cancel_event.is_set() and stage not in (JobStage.CANCELLED, None):
                 return
+            stage_to_log: str | None = None
             with _MANIFEST_IO_LOCK:
                 if stage is not None:
                     manifest.stage = stage.value
+                    if stage.value != last_logged_stage[0]:
+                        stage_to_log = stage.value
                 manifest.progress = max(0.0, min(1.0, float(progress)))
                 manifest.message = message
                 manifest.updated_at = time.time()
                 if persist:
                     save_manifest(manifest, output_dir)
                 prog_val = manifest.progress
+            if stage_to_log is not None:
+                _emit_stage_log(stage_to_log)
             if on_stage_change is not None:
                 on_stage_change(manifest)
             on_progress(prog_val, message)
@@ -857,11 +886,17 @@ class ExportJobRunner:
                     on_progress=on_progress,
                     on_stage_change=on_stage_change,
                 )
+                elapsed_s = round(time.monotonic() - started_at, 2)
+                _emit_stage_log(
+                    JobStage.DONE.value,
+                    elapsed_s=elapsed_s,
+                    output_filename=final_path.name,
+                )
                 log_event(
                     "jobs",
                     f"Completed job {manifest.job_id}",
                     extra={
-                        "elapsed_s": round(time.monotonic() - started_at, 2),
+                        "elapsed_s": elapsed_s,
                         "file": final_path.name,
                     },
                 )
@@ -1078,11 +1113,17 @@ class ExportJobRunner:
                 on_progress=on_progress,
                 on_stage_change=on_stage_change,
             )
+            elapsed_s = round(time.monotonic() - started_at, 2)
+            _emit_stage_log(
+                JobStage.DONE.value,
+                elapsed_s=elapsed_s,
+                output_filename=final_path.name,
+            )
             log_event(
                 "jobs",
                 f"Completed job {manifest.job_id}",
                 extra={
-                    "elapsed_s": round(time.monotonic() - started_at, 2),
+                    "elapsed_s": elapsed_s,
                     "file": final_path.name,
                 },
             )
@@ -1103,6 +1144,10 @@ class ExportJobRunner:
             manifest.message = "تم إلغاء المهمة"
             manifest.error = None
             save_manifest(manifest, output_dir)
+            _emit_stage_log(
+                JobStage.CANCELLED.value,
+                elapsed_s=round(time.monotonic() - started_at, 2),
+            )
             if on_stage_change is not None:
                 on_stage_change(manifest)
             on_progress(manifest.progress, manifest.message)
@@ -1118,6 +1163,10 @@ class ExportJobRunner:
                 manifest.message = "تم إلغاء المهمة"
                 manifest.error = None
                 save_manifest(manifest, output_dir)
+                _emit_stage_log(
+                    JobStage.CANCELLED.value,
+                    elapsed_s=round(time.monotonic() - started_at, 2),
+                )
                 if on_stage_change is not None:
                     on_stage_change(manifest)
                 on_progress(manifest.progress, manifest.message)
@@ -1138,6 +1187,12 @@ class ExportJobRunner:
                 manifest.error = pause_msg
                 manifest.message = pause_msg
                 save_manifest(manifest, output_dir)
+                _emit_stage_log(
+                    JobStage.PAUSED_QUOTA.value,
+                    elapsed_s=round(time.monotonic() - started_at, 2),
+                    min_wait_s=min_wait_s,
+                    error=pause_msg,
+                )
                 if on_stage_change is not None:
                     on_stage_change(manifest)
                 on_progress(manifest.progress, pause_msg)
@@ -1160,6 +1215,11 @@ class ExportJobRunner:
             manifest.error = err_msg
             manifest.message = f"فشلت المهمة: {err_msg}"
             save_manifest(manifest, output_dir)
+            _emit_stage_log(
+                JobStage.ERROR.value,
+                elapsed_s=round(time.monotonic() - started_at, 2),
+                error=err_msg,
+            )
             if on_stage_change is not None:
                 on_stage_change(manifest)
             on_progress(manifest.progress, manifest.message)

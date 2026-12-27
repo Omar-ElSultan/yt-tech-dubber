@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import re
 import threading
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
+from enum import Enum
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -15,10 +18,13 @@ from src import paths as _paths
 
 _MAX_APP_LOG_BYTES = 5 * 1024 * 1024
 _APP_LOG_BACKUP_COUNT = 3
+_MAX_EVENTS_LOG_BYTES = 5 * 1024 * 1024
+_EVENTS_LOG_BACKUP_COUNT = 3
 _MAX_ISSUES_LOG_BYTES = 2 * 1024 * 1024
 
 _LOG_LOCK = threading.Lock()
 _HANDLERS_BY_PATH: dict[str, logging.Logger] = {}
+_JSON_LOGGERS_BY_PATH: dict[str, logging.Logger] = {}
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"AIza[0-9A-Za-z_\-]{10,}"), "[REDACTED]"),
@@ -164,6 +170,73 @@ def _get_logger(log_path: Path) -> logging.Logger:
             logger.addHandler(handler)
         _HANDLERS_BY_PATH[key] = logger
         return logger
+
+
+def _get_json_logger(events_path: Path) -> logging.Logger:
+    key = str(events_path.resolve())
+    with _LOG_LOCK:
+        existing = _JSON_LOGGERS_BY_PATH.get(key)
+        if existing is not None:
+            return existing
+
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        logger_name = f"oes_dubber.events.{abs(hash(key))}"
+        logger = logging.getLogger(logger_name)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        if not logger.handlers:
+            handler = RotatingFileHandler(
+                str(events_path),
+                maxBytes=_MAX_EVENTS_LOG_BYTES,
+                backupCount=_EVENTS_LOG_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            logger.addHandler(handler)
+        _JSON_LOGGERS_BY_PATH[key] = logger
+        return logger
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Enum):
+        return _sanitize_json_value(value.value)
+    if isinstance(value, Path):
+        return redact_secrets(str(value))
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {redact_secrets(str(k)): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_sanitize_json_value(item) for item in value]
+    return redact_secrets(str(value))
+
+
+def log_json(component: str, event: str, **fields: Any) -> dict[str, Any]:
+    """Append a redacted structured JSON line to logs/events.jsonl (rotating 5MB x 3)."""
+    record: dict[str, Any] = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "component": redact_secrets(component),
+        "event": redact_secrets(event),
+    }
+    for k, v in fields.items():
+        if k in ("ts", "component", "event"):
+            continue
+        record[redact_secrets(str(k))] = _sanitize_json_value(v)
+
+    try:
+        events_path = _paths.get_events_log_path()
+        logger = _get_json_logger(events_path)
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        logger.info(line)
+    except Exception:
+        pass
+    return record
 
 
 def _format_extra(extra: dict[str, Any] | None) -> str:

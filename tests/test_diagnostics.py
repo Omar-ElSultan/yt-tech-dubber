@@ -1,14 +1,44 @@
-"""Unit tests for redacted persistent logging, issues journal, and diagnostic log APIs."""
+"""Unit tests for redacted persistent logging, issues journal, structured JSONL logs, and APIs."""
 
 from __future__ import annotations
 
+import json
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
+import live_server
 from live_server import create_live_app
-from src.diagnostics import diagnose_error, log_event, log_issue, read_recent_logs, redact_secrets
+from src import diagnostics
+from src.diagnostics import (
+    diagnose_error,
+    log_event,
+    log_issue,
+    log_json,
+    read_recent_logs,
+    redact_secrets,
+)
+from src.export_job import ExportJobRunner, JobManifest, serialize_request
+from src.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
+from src.models import (
+    ArabicStyle,
+    DownloadMergeRequest,
+    ExportKind,
+    OutputFormat,
+    ProviderName,
+    TranscriptCue,
+)
+from tests.fakes import FakeGeminiClient
+
+
+class _FakeAPIError(Exception):
+    def __init__(self, message: str, *, code: int, status: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status = status
 
 
 def test_redact_secrets_strips_all_supported_key_formats() -> None:
@@ -109,3 +139,282 @@ def test_system_logs_endpoints_enforce_local_origin(tmp_path: Path, monkeypatch)
             assert open_resp.status_code == 200
             mock_reveal.assert_called_once()
             assert open_resp.json()["ok"] is True
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_log_json_writes_redacted_jsonl_and_rotates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert diagnostics._MAX_EVENTS_LOG_BYTES == 5 * 1024 * 1024
+    assert diagnostics._EVENTS_LOG_BACKUP_COUNT == 3
+
+    logs_dir = tmp_path / "logs"
+    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
+    monkeypatch.setattr(diagnostics, "_MAX_EVENTS_LOG_BYTES", 512)
+
+    rec = log_json(
+        "gemini_gateway",
+        "request_error",
+        latency_ms=145,
+        key_slot="slot-1",
+        model="gemini-2.5-flash",
+        error_kind="rate_limit",
+        raw_secret="AIzaSySuperSecretKey123456789",
+        nested={"auth": "Bearer superSecretToken98765"},
+    )
+    assert rec["component"] == "gemini_gateway"
+    assert rec["event"] == "request_error"
+    assert rec["latency_ms"] == 145
+    assert "AIzaSySuperSecretKey123456789" not in json.dumps(rec)
+    assert "superSecretToken98765" not in json.dumps(rec)
+
+    events_path = logs_dir / "events.jsonl"
+    assert events_path.exists()
+    rows = _read_jsonl(events_path)
+    assert len(rows) == 1
+    assert rows[0]["ts"]
+    assert rows[0]["key_slot"] == "slot-1"
+    assert rows[0]["error_kind"] == "rate_limit"
+    assert "[REDACTED]" in rows[0]["raw_secret"]
+    assert "[REDACTED]" in rows[0]["nested"]["auth"]
+
+    # Exceed 512 bytes multiple times to prove 3-backup rotation works
+    for idx in range(30):
+        log_json(
+            "rotation_test",
+            "fill",
+            seq=idx,
+            payload="x" * 90,
+        )
+
+    assert (logs_dir / "events.jsonl.1").exists()
+    assert (logs_dir / "events.jsonl.2").exists()
+    assert (logs_dir / "events.jsonl.3").exists()
+    assert not (logs_dir / "events.jsonl.4").exists()
+
+
+def test_gemini_gateway_emits_structured_jsonl_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs_dir = tmp_path / "logs"
+    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
+
+    now = [100.0]
+
+    def _clock() -> float:
+        now[0] += 0.05
+        return now[0]
+
+    clients = {
+        "key-a": FakeGeminiClient(
+            responses=[_FakeAPIError("429 RESOURCE_EXHAUSTED rpm", code=429, status="RESOURCE_EXHAUSTED")]
+        ),
+        "key-b": FakeGeminiClient(responses=["ترجمة سليمة"]),
+    }
+    gw = GeminiGateway(
+        keys=["key-a", "key-b"],
+        slot_names=["slot-a", "slot-b"],
+        client_factory=lambda k: clients[k],
+        policy=RetryPolicy(max_attempts_per_slot=1, base_delay_s=0.0, max_delay_s=0.0),
+        ledger=UsageLedger(persist=False),
+        clock=_clock,
+        sleep=lambda _s: None,
+    )
+
+    res = gw.generate_text(models=["gemini-2.5-flash"], system_prompt="sys", user_prompt="hello")
+    assert res.value == "ترجمة سليمة"
+
+    events = _read_jsonl(logs_dir / "events.jsonl")
+    gw_events = [e for e in events if e.get("component") == "gemini_gateway"]
+    assert len(gw_events) == 2
+
+    err_ev, ok_ev = gw_events
+    assert err_ev["event"] == "request_error"
+    assert err_ev["key_slot"] == "slot-a"
+    assert err_ev["model"] == "gemini-2.5-flash"
+    assert err_ev["error_kind"] == "rate_limit"
+    assert isinstance(err_ev["latency_ms"], int) and err_ev["latency_ms"] >= 0
+
+    assert ok_ev["event"] == "request_ok"
+    assert ok_ev["key_slot"] == "slot-b"
+    assert ok_ev["model"] == "gemini-2.5-flash"
+    assert ok_ev["error_kind"] is None
+    assert isinstance(ok_ev["latency_ms"], int) and ok_ev["latency_ms"] >= 0
+
+
+def test_export_job_emits_structured_stage_transition_jsonl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs_dir = tmp_path / "logs"
+    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
+
+    pcm = b"\x00\x00" * 24000
+    gw = GeminiGateway(
+        keys=["k1"],
+        slot_names=["slot-1"],
+        client_factory=lambda _k: FakeGeminiClient(default_text="مرحبا بالعالم", default_pcm=pcm),
+        policy=RetryPolicy(max_attempts_per_slot=1, base_delay_s=0.0, max_delay_s=0.0),
+        ledger=UsageLedger(persist=False),
+        sleep=lambda _s: None,
+    )
+
+    out_dir = tmp_path / "out"
+    req = DownloadMergeRequest(
+        url="https://youtu.be/dQw4w9WgXcQ",
+        export_kind=ExportKind.AUDIO_DUBBED,
+        output_format=OutputFormat.MP3,
+        provider=ProviderName.GEMINI,
+        style=ArabicStyle.EGYPTIAN,
+        voice="Charon",
+        output_dir=out_dir,
+    )
+    manifest = JobManifest(
+        job_id="jobjson1",
+        request=serialize_request(req),
+        video_id="dQw4w9WgXcQ",
+        stage="queued",
+    )
+
+    def _fake_build_track(_segs, _dur, out_wav: Path, **_kw) -> Path:
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        out_wav.write_bytes(b"RIFFfake")
+        return out_wav
+
+    def _fake_export_audio(_wav: Path, out_path: Path, **_kw) -> Path:
+        out_path.write_bytes(b"ID3fake")
+        return out_path
+
+    runner = ExportJobRunner(
+        gateway=gw,
+        cache_root=out_dir / "_live_cache",
+        build_track_fn=_fake_build_track,
+        export_audio_fn=_fake_export_audio,
+        probe_media_fn=lambda _p: {"duration": 5.0},
+        title_fn=lambda _vid: "Log Demo",
+        auto_fit_duration=False,
+    )
+
+    result = runner.run(
+        manifest,
+        on_progress=lambda _p, _m: None,
+        cancel_event=threading.Event(),
+        prefetched_cues=[TranscriptCue(text="Hello world", start=0.0, duration=4.0)],
+    )
+    assert result.stage == "done"
+
+    events = _read_jsonl(logs_dir / "events.jsonl")
+    job_events = [e for e in events if e.get("component") == "export_job"]
+    stages = [e["stage"] for e in job_events]
+    assert stages == ["probing", "dubbing", "merging", "done"]
+    assert all(e["job_id"] == "jobjson1" and e["video_id"] == "dQw4w9WgXcQ" for e in job_events)
+    assert job_events[-1]["output_filename"] == result.output_filename
+    assert "elapsed_s" in job_events[-1]
+
+    # Gateway events from the same job also landed in events.jsonl
+    gw_events = [e for e in events if e.get("component") == "gemini_gateway"]
+    assert any(e["kind"] == "text" and e["event"] == "request_ok" for e in gw_events)
+    assert any(e["kind"] == "tts" and e["event"] == "request_ok" for e in gw_events)
+
+
+def test_export_job_emits_paused_quota_jsonl_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs_dir = tmp_path / "logs"
+    monkeypatch.setattr("src.paths.get_logs_dir", lambda: logs_dir)
+
+    quota_err = _FakeAPIError(
+        "429 RESOURCE_EXHAUSTED GenerateRequestsPerDayPerProjectPerModel limit: 10",
+        code=429,
+        status="RESOURCE_EXHAUSTED",
+    )
+
+    def _scripted_audio_quota(kwargs: dict) -> object:
+        config = kwargs.get("config")
+        modalities = getattr(config, "response_modalities", None) or []
+        if "AUDIO" in modalities:
+            raise quota_err
+        return "مرحبا"
+
+    gw = GeminiGateway(
+        keys=["k1"],
+        slot_names=["slot-1"],
+        client_factory=lambda _k: FakeGeminiClient(responses=[_scripted_audio_quota, _scripted_audio_quota, _scripted_audio_quota, _scripted_audio_quota]),
+        policy=RetryPolicy(max_attempts_per_slot=1, base_delay_s=0.0, max_delay_s=0.0),
+        ledger=UsageLedger(persist=False),
+        sleep=lambda _s: None,
+    )
+
+    out_dir = tmp_path / "out"
+    req = DownloadMergeRequest(
+        url="https://youtu.be/dQw4w9WgXcQ",
+        export_kind=ExportKind.AUDIO_DUBBED,
+        output_format=OutputFormat.MP3,
+        provider=ProviderName.GEMINI,
+        style=ArabicStyle.EGYPTIAN,
+        voice="Charon",
+        output_dir=out_dir,
+    )
+    manifest = JobManifest(
+        job_id="jobquota1",
+        request=serialize_request(req),
+        video_id="dQw4w9WgXcQ",
+        stage="queued",
+    )
+    runner = ExportJobRunner(
+        gateway=gw,
+        cache_root=out_dir / "_live_cache",
+        title_fn=lambda _vid: "Quota Demo",
+        auto_fit_duration=False,
+    )
+
+    result = runner.run(
+        manifest,
+        on_progress=lambda _p, _m: None,
+        cancel_event=threading.Event(),
+        prefetched_cues=[TranscriptCue(text="Hello world", start=0.0, duration=4.0)],
+    )
+    assert result.stage == "paused_quota"
+
+    events = _read_jsonl(logs_dir / "events.jsonl")
+    job_events = [e for e in events if e.get("component") == "export_job"]
+    assert job_events[-1]["stage"] == "paused_quota"
+    assert job_events[-1]["job_id"] == "jobquota1"
+    assert job_events[-1]["error"]
+
+    tts_errs = [
+        e for e in events if e.get("component") == "gemini_gateway" and e.get("kind") == "tts"
+    ]
+    assert any(e["error_kind"] == "daily_quota" for e in tts_errs)
+
+
+def test_live_server_module_split_contracts_and_line_budget() -> None:
+    from src.app import jobs_api, live_api, settings_api, win_shell
+
+    server_path = Path(live_server.__file__).resolve()
+    line_count = len(server_path.read_text(encoding="utf-8").splitlines())
+    assert line_count < 250, f"live_server.py must stay under 250 lines (got {line_count})"
+
+    for attr in (
+        "APP_VERSION",
+        "DEFAULT_LIVE_HOST",
+        "DEFAULT_LIVE_PORT",
+        "app",
+        "create_live_app",
+        "_reveal_in_file_manager",
+        "_win32_open_and_select",
+        "_pick_folder_native",
+        "_media_type_for",
+    ):
+        assert hasattr(live_server, attr), f"live_server missing required symbol {attr}"
+
+    assert callable(win_shell._win32_open_and_select)
+    assert callable(win_shell._reveal_in_file_manager)
+    assert callable(win_shell._pick_folder_native)
+    assert callable(settings_api.build_settings_router)
+    assert callable(jobs_api.build_jobs_router)
+    assert callable(live_api.build_live_router)
