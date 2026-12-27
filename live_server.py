@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from src.dependencies import DependencyManager
 from src.diagnostics import log_event, log_issue, read_recent_logs, redact_secrets
 from src.downloader import DownloadError, probe_video_formats
+from src.gemini_gateway import GeminiGateway, UsageLedger
 from src.jobs import (
     DownloadJobManager,
     delete_library_file,
@@ -69,7 +70,7 @@ from src.secrets_store import (
     update_encrypted_env_file,
 )
 from src.transcript import TranscriptExtractionError
-from src.tts import default_voice_for_env, list_voice_choices, reset_tts_runtime_state
+from src.tts import default_voice_for_env, list_voice_choices
 
 DEFAULT_LIVE_HOST = "127.0.0.1"
 DEFAULT_LIVE_PORT = 8765
@@ -387,13 +388,27 @@ def create_live_app(
     *,
     job_manager: DownloadJobManager | None = None,
     dependency_manager: DependencyManager | None = None,
+    gateway: GeminiGateway | None = None,
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
     probe_fn: Callable[[str], VideoProbeInfo] = probe_video_formats,
 ) -> FastAPI:
     """Create the FastAPI v2.1 app for Omar ElSultan dubber Desktop Studio & Chrome Extension."""
     configure_bundled_binaries()
     requested_dir = Path(output_dir).resolve()
-    session_manager = manager or LiveSessionManager(cache_root=requested_dir / "_live_cache")
+    if gateway is not None:
+        active_gateway = gateway
+    elif manager is not None and manager.gateway is not None:
+        active_gateway = manager.gateway
+    else:
+        active_gateway = GeminiGateway(
+            keys=get_gemini_api_keys(load_env=False),
+            keys_provider=lambda: get_gemini_api_keys(load_env=False),
+            ledger=UsageLedger(),
+        )
+    session_manager = manager or LiveSessionManager(
+        cache_root=requested_dir / "_live_cache",
+        gateway=active_gateway,
+    )
     jobs = job_manager or DownloadJobManager(session_manager=session_manager)
     deps = dependency_manager or DependencyManager()
     config_lock = threading.Lock()
@@ -418,6 +433,7 @@ def create_live_app(
         version=APP_VERSION,
         lifespan=lifespan,
     )
+    app.state.gemini_gateway = active_gateway
     app.state.session_manager = session_manager
     app.state.job_manager = jobs
     app.state.dependency_manager = deps
@@ -496,6 +512,7 @@ def create_live_app(
             "ytdlp_available": bool(tools_by_id.get("ytdlp", {}).get("installed")),
             "all_deps_ready": bool(dep_report.get("all_ready")),
             "missing_deps": dep_report.get("missing_ids", []),
+            "usage_ledger": active_gateway.ledger.snapshot(),
         }
 
     @app.get("/api/system/config")
@@ -579,8 +596,8 @@ def create_live_app(
             },
         )
 
-        # Force live sessions, TTS cooldowns & router lookup to pick up newly saved keys cleanly
-        reset_tts_runtime_state()
+        # Force live sessions, gateway cooldowns/keys & router lookup to pick up newly saved keys cleanly
+        active_gateway.reset()
         session_manager.close_all()
         cfg = RouterConfig.from_env(load_dotenv_file=False)
         status = _read_keys_status(env_path)

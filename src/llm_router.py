@@ -1,14 +1,19 @@
-"""Google AI Studio-only LLM router with multi-key and multi-model fallback rotation."""
+"""Google AI Studio-only LLM router with multi-key and multi-model fallback via GeminiGateway."""
 
 from __future__ import annotations
 
 import os
-import re
 import threading
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Protocol
 
 from src.diagnostics import log_event, log_issue
+from src.gemini_gateway import (
+    GatewayExhaustedError,
+    GeminiGateway,
+    RetryPolicy,
+    UsageLedger,
+)
 from src.models import ProviderFailure, ProviderName, TranslationResult
 from src.secrets_store import get_gemini_api_keys
 
@@ -78,7 +83,11 @@ class RouterConfig:
         model = (source.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
         return cls(gemini_api_keys=tuple(keys), gemini_model=model)
 
-    def build_providers(self) -> dict[str, LLMProvider]:
+    def build_providers(
+        self,
+        *,
+        gateway: GeminiGateway | None = None,
+    ) -> dict[str, LLMProvider]:
         """Instantiate one GeminiProvider slot per configured Google AI Studio key."""
         providers: dict[str, LLMProvider] = {}
         for idx, key in enumerate(self.gemini_api_keys):
@@ -88,6 +97,7 @@ class RouterConfig:
                 model=self.gemini_model,
                 name=slot_name,
                 fallback_models=GEMINI_TEXT_FALLBACK_MODELS,
+                gateway=gateway,
             )
         return providers
 
@@ -99,7 +109,7 @@ class RouterConfig:
 
 
 class GeminiProvider:
-    """Google AI Studio adapter using the official google-genai SDK with model fallback."""
+    """Google AI Studio adapter delegating text generation and fallback to GeminiGateway."""
 
     def __init__(
         self,
@@ -109,93 +119,72 @@ class GeminiProvider:
         name: str = ProviderName.GEMINI.value,
         fallback_models: tuple[str, ...] = (),
         client: object | None = None,
+        gateway: GeminiGateway | None = None,
     ) -> None:
         self.name = name
         self._api_key = api_key
         self.model = model
         self._fallback_models = tuple(fallback_models)
         self._client = client
-        self._client_lock = threading.Lock()
+        self._gateway = gateway
+        self._local_gateway: GeminiGateway | None = None
+        self._gateway_lock = threading.Lock()
 
-    def _get_client(self):
-        if self._client is None:
-            with self._client_lock:
-                if self._client is None:
-                    from google import genai
+    def _get_gateway(self) -> tuple[GeminiGateway, str | None]:
+        if self._gateway is not None:
+            return self._gateway, self._api_key
+        if self._local_gateway is None:
+            with self._gateway_lock:
+                if self._local_gateway is None:
+                    if self._client is not None:
+                        injected = self._client
+                        self._local_gateway = GeminiGateway(
+                            keys=[self._api_key],
+                            slot_names=[self.name],
+                            client_factory=lambda _k: injected,
+                            policy=RetryPolicy(max_attempts_per_slot=1, base_delay_s=0.0),
+                            ledger=UsageLedger(persist=False),
+                        )
+                    else:
+                        self._local_gateway = GeminiGateway(
+                            keys=[self._api_key],
+                            slot_names=[self.name],
+                            ledger=UsageLedger(persist=False),
+                        )
+        return self._local_gateway, None
 
-                    self._client = genai.Client(
-                        api_key=self._api_key,
-                        http_options={"api_version": "v1beta"},
-                    )
-        return self._client
-
-    def generate(self, system_prompt: str, user_prompt: str) -> str:
-        from google.genai import errors as genai_errors
-        from google.genai import types
-
-        client = self._get_client()
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        gw, only_key = self._get_gateway()
         model_chain = [self.model] + [m for m in self._fallback_models if m != self.model]
-        last_rate_err: Exception | None = None
-        last_err: Exception | None = None
-
-        for candidate_model in model_chain:
-            try:
-                response = client.models.generate_content(
-                    model=candidate_model,
-                    contents=user_prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_prompt,
-                        temperature=0.4,
-                    ),
-                )
-            except genai_errors.APIError as exc:
-                code = getattr(exc, "code", None)
-                status = str(getattr(exc, "status", "") or "")
-                low = str(exc).lower()
-                if code in (401, 403) or "api_key_invalid" in low or status == "UNAUTHENTICATED":
-                    raise ProviderError(
-                        f"مفتاح Google AI Studio غير صالح أو غير مفعّل ({self.name}): {exc}"
-                    ) from exc
-                if code == 429 or status == "RESOURCE_EXHAUSTED" or re.search(r"(?<![a-z0-9])429(?![a-z0-9])", low):
-                    last_rate_err = exc
-                    log_event(
-                        "llm_router",
-                        f"{self.name} hit 429 on {candidate_model}; trying next Gemini model",
-                        level="WARNING",
-                    )
-                    continue
-                last_err = exc
-                continue
-            except Exception as exc:
-                low = str(exc).lower()
-                if "api_key_invalid" in low or "unauthenticated" in low:
-                    raise ProviderError(
-                        f"مفتاح Google AI Studio غير صالح أو غير مفعّل ({self.name}): {exc}"
-                    ) from exc
-                if "resource_exhausted" in low or re.search(r"(?<![a-z0-9])429(?![a-z0-9])", low):
-                    last_rate_err = exc
-                    log_event(
-                        "llm_router",
-                        f"{self.name} hit 429 on {candidate_model}; trying next Gemini model",
-                        level="WARNING",
-                    )
-                    continue
-                last_err = exc
-                continue
-
-            text = (getattr(response, "text", None) or "").strip()
-            if not text:
-                last_err = ProviderError(f"Gemini ({candidate_model}) returned an empty response.")
-                continue
-            return text
-
-        if last_rate_err is not None:
-            raise ProviderRateLimitError(
-                f"Gemini rate limit (429) on {self.name}: {last_rate_err}"
-            ) from last_rate_err
-        if last_err is not None:
-            raise ProviderError(f"Gemini request failed on {self.name}: {last_err}") from last_err
-        raise ProviderError(f"Gemini request failed on {self.name}.")
+        try:
+            result = gw.generate_text(
+                models=model_chain,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=0.4,
+                cancel_event=cancel_event,
+                only_key=only_key,
+            )
+            return result.value
+        except GatewayExhaustedError as exc:
+            has_rate_limit = exc.saw_daily_quota or any(f.is_rate_limit for f in exc.failures)
+            if exc.saw_auth and not has_rate_limit:
+                raise ProviderError(
+                    f"مفتاح Google AI Studio غير صالح أو غير مفعّل ({self.name}): {exc}"
+                ) from (exc.last_error or exc)
+            if has_rate_limit:
+                raise ProviderRateLimitError(
+                    f"Gemini rate limit (429) on {self.name}: {exc}"
+                ) from (exc.last_error or exc)
+            raise ProviderError(
+                f"Gemini request failed on {self.name}: {exc}"
+            ) from (exc.last_error or exc)
 
 
 class LLMRouter:
@@ -210,9 +199,10 @@ class LLMRouter:
         env: Mapping[str, str] | None = None,
         *,
         load_dotenv_file: bool = True,
+        gateway: GeminiGateway | None = None,
     ) -> LLMRouter:
         config = RouterConfig.from_env(env=env, load_dotenv_file=load_dotenv_file)
-        return cls(config.build_providers())
+        return cls(config.build_providers(gateway=gateway))
 
     @property
     def available_providers(self) -> list[str]:

@@ -5,6 +5,7 @@
 # Generated artifacts & runtime logs
 outputs/
 logs/
+usage_ledger.json
 
 # Python caches & virtualenvs
 __pycache__/

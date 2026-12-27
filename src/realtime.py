@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from src.diagnostics import log_event, log_issue
+from src.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
 from src.llm_router import LLMRouter
 from src.models import (
     ArabicStyle,
@@ -52,6 +53,28 @@ WINDOW_PROFILES: dict[str, dict[str, float | int]] = {
 }
 
 
+def _wrap_injected_tts_clients(
+    gemini_tts_client: Any = None,
+    gemini_tts_clients: Sequence[Any] | None = None,
+) -> GeminiGateway | None:
+    """Wrap legacy injected test TTS client(s) in a GeminiGateway via client_factory."""
+    if gemini_tts_clients:
+        injected = list(gemini_tts_clients)
+    elif gemini_tts_client is not None:
+        injected = [gemini_tts_client]
+    else:
+        return None
+    slot_names = [f"client_{i}" for i in range(len(injected))]
+    client_map = dict(zip(slot_names, injected))
+    return GeminiGateway(
+        keys=slot_names,
+        slot_names=slot_names,
+        client_factory=lambda k: client_map[k],
+        policy=RetryPolicy(base_delay_s=0.0),
+        ledger=UsageLedger(persist=False),
+    )
+
+
 @dataclass
 class _SegmentSlot:
     status: SegmentStatus = SegmentStatus.PENDING
@@ -78,6 +101,7 @@ class LiveDubbingSession:
         rate: int | str = DEFAULT_SPEECH_RATE,
         window_profile: str = "live",
         cache_root: Path = DEFAULT_LIVE_CACHE_DIR,
+        gateway: GeminiGateway | None = None,
         gemini_tts_client: Any = None,
         gemini_tts_clients: Sequence[Any] | None = None,
         auto_fit_duration: bool = True,
@@ -92,8 +116,11 @@ class LiveDubbingSession:
         self.rate = format_speech_rate(rate)
         self.window_profile = window_profile if window_profile in WINDOW_PROFILES else "live"
         self._router = router
-        self._gemini_tts_client = gemini_tts_client
-        self._gemini_tts_clients = gemini_tts_clients
+        self._gateway: GeminiGateway | None = (
+            gateway
+            if gateway is not None
+            else _wrap_injected_tts_clients(gemini_tts_client, gemini_tts_clients)
+        )
         self._auto_fit_duration = auto_fit_duration
 
         cache_fingerprint = hashlib.sha1(
@@ -372,8 +399,8 @@ class LiveDubbingSession:
                 voice=eff_voice,
                 rate=self.rate,
                 style=self.style,
-                gemini_client=self._gemini_tts_client,
-                gemini_clients=self._gemini_tts_clients,
+                gateway=self._gateway,
+                cancel_event=self._stop_event,
                 preferred_model=eff_model,
                 return_pcm=True,
             )
@@ -457,7 +484,7 @@ class LiveDubbingSession:
                 slot.error = None
                 if slot.event is not None:
                     slot.event.set()
-        except FutureCancelledError:
+        except (FutureCancelledError, InterruptedError):
             with self._lock:
                 slot = self._slots[index]
                 if slot.status == SegmentStatus.PROCESSING:
@@ -509,25 +536,37 @@ class LiveSessionManager:
     def __init__(
         self,
         *,
-        router_factory: Callable[[], LLMRouter] = LLMRouter.from_env,
+        router_factory: Callable[[], LLMRouter] | None = None,
         transcript_api_cls: Any = None,
         http_get_json: Callable[[str, float], dict[str, Any]] | None = None,
+        gateway: GeminiGateway | None = None,
         gemini_tts_client: Any = None,
         gemini_tts_clients: Sequence[Any] | None = None,
         cache_root: Path = DEFAULT_LIVE_CACHE_DIR,
         auto_fit_duration: bool = True,
     ) -> None:
-        self._router_factory = router_factory
+        self._gateway: GeminiGateway | None = (
+            gateway
+            if gateway is not None
+            else _wrap_injected_tts_clients(gemini_tts_client, gemini_tts_clients)
+        )
+        self._router_factory: Callable[[], LLMRouter] = (
+            router_factory
+            if router_factory is not None
+            else (lambda: LLMRouter.from_env(gateway=self._gateway))
+        )
         self._transcript_api_cls = transcript_api_cls
         self._http_get_json = http_get_json
-        self._gemini_tts_client = gemini_tts_client
-        self._gemini_tts_clients = gemini_tts_clients
         self._cache_root = cache_root
         self._auto_fit_duration = auto_fit_duration
 
         self._lock = threading.Lock()
         self._sessions: dict[str, LiveDubbingSession] = {}
         self._key_to_session_id: dict[tuple[str, str, str, str, str], str] = {}
+
+    @property
+    def gateway(self) -> GeminiGateway | None:
+        return self._gateway
 
     def create_or_get_session(
         self,
@@ -593,8 +632,7 @@ class LiveSessionManager:
             rate=formatted_rate,
             window_profile=resolved_profile,
             cache_root=self._cache_root,
-            gemini_tts_client=self._gemini_tts_client,
-            gemini_tts_clients=self._gemini_tts_clients,
+            gateway=self._gateway,
             auto_fit_duration=self._auto_fit_duration,
         )
 
