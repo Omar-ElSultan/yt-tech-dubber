@@ -190,6 +190,7 @@ class JobStage(str, Enum):
     DOWNLOADING = "downloading"
     DUBBING = "dubbing"
     MERGING = "merging"
+    PAUSED_QUOTA = "paused_quota"
     DONE = "done"
     ERROR = "error"
     CANCELLED = "cancelled"

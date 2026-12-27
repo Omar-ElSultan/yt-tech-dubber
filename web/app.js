@@ -1270,15 +1270,18 @@
       track.appendChild(fill);
       card.appendChild(track);
 
-      const foot = createEl("div", job.stage === "error" ? "job-foot job-foot-error" : "job-foot");
+      const foot = createEl(
+        "div",
+        job.stage === "error" || job.stage === "paused_quota" ? "job-foot job-foot-error" : "job-foot"
+      );
       const msg = createEl(
         "span",
-        job.stage === "error" ? "err-text" : "",
+        job.stage === "error" || job.stage === "paused_quota" ? "err-text" : "",
         job.message || job.stage
       );
       const actions = createEl("div", "job-actions");
 
-      const active = !["done", "error", "cancelled"].includes(job.stage);
+      const active = !["done", "error", "cancelled", "paused_quota"].includes(job.stage);
       if (active) {
         const cancelBtn = createEl("button", "btn-ghost danger", "إلغاء");
         cancelBtn.type = "button";
@@ -1292,7 +1295,7 @@
           }
         });
         actions.appendChild(cancelBtn);
-      } else if (job.stage === "error" || job.stage === "cancelled") {
+      } else if (job.stage === "error" || job.stage === "cancelled" || job.stage === "paused_quota") {
         const retryBtn = createEl("button", "btn-ghost", "إعادة المحاولة");
         retryBtn.type = "button";
         retryBtn.addEventListener("click", async () => {
@@ -1344,7 +1347,7 @@
       const data = await res.json();
       const jobs = Array.isArray(data.jobs) ? data.jobs : [];
       renderJobs(jobs);
-      const hasActive = jobs.some((j) => !["done", "error", "cancelled"].includes(j.stage));
+      const hasActive = jobs.some((j) => !["done", "error", "cancelled", "paused_quota"].includes(j.stage));
       if (hasActive) {
         ensureJobsPolling();
       } else if (state.jobsTimer) {

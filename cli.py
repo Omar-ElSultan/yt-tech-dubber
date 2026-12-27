@@ -20,7 +20,6 @@ from src.models import (
     ProviderName,
     VOICE_PRESETS,
 )
-from src.realtime import LiveSessionManager
 from src.tts import default_voice_for_env, format_speech_rate
 
 _FORMAT_CHOICES: tuple[str, ...] = (
@@ -109,13 +108,14 @@ def main(
         print(f"Argument error: {exc}", file=sys.stderr)
         return 2
 
-    owned_session_manager: LiveSessionManager | None = None
+    owned_manager: DownloadJobManager | None = None
     manager = job_manager
     if manager is None:
-        owned_session_manager = LiveSessionManager(
-            cache_root=request.output_dir / "_live_cache"
+        owned_manager = DownloadJobManager(
+            cache_root=request.output_dir / "_live_cache",
+            output_dir=request.output_dir,
         )
-        manager = DownloadJobManager(session_manager=owned_session_manager)
+        manager = owned_manager
 
     job_id: str | None = None
     try:
@@ -156,7 +156,7 @@ def main(
                     print(f"Script    : {job['script_path']}")
                 return 0
 
-            if stage == JobStage.ERROR.value:
+            if stage in (JobStage.ERROR.value, JobStage.PAUSED_QUOTA.value):
                 err_msg = job.get("error") or message or "Export failed."
                 print(f"Error: {err_msg}", file=sys.stderr)
                 return 1
@@ -176,9 +176,8 @@ def main(
         print("\nCancelled by user.", file=sys.stderr)
         return 130
     finally:
-        if owned_session_manager is not None:
-            manager.close_all()
-            owned_session_manager.close_all()
+        if owned_manager is not None:
+            owned_manager.close_all()
 
 
 if __name__ == "__main__":

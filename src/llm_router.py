@@ -34,12 +34,32 @@ class ProviderError(RuntimeError):
 class ProviderRateLimitError(ProviderError):
     """Raised when Google AI Studio returns HTTP 429 / quota exhaustion across models on a key."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        saw_daily_quota: bool = False,
+        min_wait_s: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.saw_daily_quota: bool = saw_daily_quota
+        self.min_wait_s: float | None = min_wait_s
+
 
 class AllProvidersFailedError(RuntimeError):
     """Raised when every configured Google AI Studio key fails."""
 
-    def __init__(self, failures: list[ProviderFailure], *, no_configured_providers: bool = False) -> None:
+    def __init__(
+        self,
+        failures: list[ProviderFailure],
+        *,
+        no_configured_providers: bool = False,
+        saw_daily_quota: bool = False,
+        min_wait_s: float | None = None,
+    ) -> None:
         self.failures = tuple(failures)
+        self.saw_daily_quota: bool = saw_daily_quota
+        self.min_wait_s: float | None = min_wait_s
         if no_configured_providers or not failures:
             msg = (
                 "لا يوجد مفتاح Google AI Studio (GEMINI_API_KEY) مهيأ. "
@@ -180,7 +200,9 @@ class GeminiProvider:
                 ) from (exc.last_error or exc)
             if has_rate_limit:
                 raise ProviderRateLimitError(
-                    f"Gemini rate limit (429) on {self.name}: {exc}"
+                    f"Gemini rate limit (429) on {self.name}: {exc}",
+                    saw_daily_quota=exc.saw_daily_quota,
+                    min_wait_s=exc.min_wait_s,
                 ) from (exc.last_error or exc)
             raise ProviderError(
                 f"Gemini request failed on {self.name}: {exc}"
@@ -238,6 +260,8 @@ class LLMRouter:
     ) -> TranslationResult:
         chain = self.resolve_chain(demoted_providers=demoted_providers)
         failures: list[ProviderFailure] = []
+        saw_daily_quota = False
+        min_wait_s: float | None = None
 
         if not chain:
             err = AllProvidersFailedError([], no_configured_providers=True)
@@ -255,6 +279,14 @@ class LLMRouter:
                     failures=tuple(failures),
                 )
             except ProviderRateLimitError as exc:
+                if exc.saw_daily_quota:
+                    saw_daily_quota = True
+                if exc.min_wait_s is not None:
+                    min_wait_s = (
+                        exc.min_wait_s
+                        if min_wait_s is None
+                        else min(min_wait_s, exc.min_wait_s)
+                    )
                 log_event(
                     "llm_router",
                     f"Key slot {provider_name} hit 429 rate limit: {exc}",
@@ -274,6 +306,10 @@ class LLMRouter:
                     ProviderFailure(provider=provider_name, error=str(exc), is_rate_limit=is_429)
                 )
 
-        err = AllProvidersFailedError(failures)
+        err = AllProvidersFailedError(
+            failures,
+            saw_daily_quota=saw_daily_quota,
+            min_wait_s=min_wait_s,
+        )
         log_issue("llm_router", str(err), exc=err)
         raise err

@@ -350,6 +350,7 @@ def synthesize_speech_gemini(
     api_key: str | None = None,
     api_keys: Sequence[str] | None = None,
     model: str | None = None,
+    models: Sequence[str] | None = None,
     client: Any = None,
     clients: Sequence[Any] | None = None,
     gateway: GeminiGateway | None = None,
@@ -373,6 +374,7 @@ def synthesize_speech_gemini(
     api_key: str | None = None,
     api_keys: Sequence[str] | None = None,
     model: str | None = None,
+    models: Sequence[str] | None = None,
     client: Any = None,
     clients: Sequence[Any] | None = None,
     gateway: GeminiGateway | None = None,
@@ -395,6 +397,7 @@ def synthesize_speech_gemini(
     api_key: str | None = None,
     api_keys: Sequence[str] | None = None,
     model: str | None = None,
+    models: Sequence[str] | None = None,
     client: Any = None,
     clients: Sequence[Any] | None = None,
     gateway: GeminiGateway | None = None,
@@ -429,12 +432,19 @@ def synthesize_speech_gemini(
     )
 
     primary_model = (model or os.environ.get("GEMINI_TTS_MODEL") or DEFAULT_GEMINI_TTS_MODEL).strip()
-    model_chain = [primary_model] + [m for m in GEMINI_TTS_FALLBACK_MODELS if m != primary_model]
+    if models:
+        cleaned_models = [m.strip() for m in models if m and m.strip()]
+        if model and model.strip():
+            model_chain = [model.strip()] + [m for m in cleaned_models if m != model.strip()]
+        else:
+            model_chain = cleaned_models or [primary_model]
+    else:
+        model_chain = [primary_model] + [m for m in GEMINI_TTS_FALLBACK_MODELS if m != primary_model]
     lang_code = "ar-EG" if style == ArabicStyle.EGYPTIAN else "ar-XA"
 
     pieces = split_tts_text(cleaned_text, max_chars=max_chunk_chars)
     pcm_buffer = bytearray()
-    winning_model = primary_model
+    winning_model = model_chain[0]
     winning_slot = ""
 
     for piece in pieces:
@@ -448,7 +458,7 @@ def synthesize_speech_gemini(
             )
         except GatewayExhaustedError as exc:
             if active_gateway.key_count() == 0:
-                raise RuntimeError(str(exc)) from exc
+                raise
             friendly = _format_gemini_tts_error(
                 exc.last_error or exc,
                 key_count=max(1, active_gateway.key_count()),
@@ -462,7 +472,14 @@ def synthesize_speech_gemini(
                 exc=exc.last_error or exc,
                 context={"voice": chosen_voice, "keys": active_gateway.key_count()},
             )
-            raise RuntimeError(friendly) from (exc.last_error or exc)
+            raise GatewayExhaustedError(
+                friendly,
+                failures=exc.failures,
+                min_wait_s=exc.min_wait_s,
+                saw_auth=exc.saw_auth,
+                saw_daily_quota=exc.saw_daily_quota,
+                last_error=exc.last_error or exc,
+            ) from (exc.last_error or exc)
 
         pcm_buffer.extend(result.value)
         winning_model = result.model
@@ -499,6 +516,7 @@ def synthesize_speech(
     cancel_event: threading.Event | None = None,
     max_chunk_chars: int | None = None,
     preferred_model: str | None = None,
+    models: Sequence[str] | None = None,
     result_meta: dict[str, str] | None = None,
     return_pcm: Literal[True],
 ) -> tuple[bytes, int, dict[str, str]]: ...
@@ -518,6 +536,7 @@ def synthesize_speech(
     cancel_event: threading.Event | None = None,
     max_chunk_chars: int | None = None,
     preferred_model: str | None = None,
+    models: Sequence[str] | None = None,
     result_meta: dict[str, str] | None = None,
     return_pcm: Literal[False] = False,
 ) -> Path: ...
@@ -536,6 +555,7 @@ def synthesize_speech(
     cancel_event: threading.Event | None = None,
     max_chunk_chars: int | None = None,
     preferred_model: str | None = None,
+    models: Sequence[str] | None = None,
     result_meta: dict[str, str] | None = None,
     return_pcm: bool = False,
 ) -> Path | tuple[bytes, int, dict[str, str]]:
@@ -547,6 +567,7 @@ def synthesize_speech(
         rate=rate,
         style=style,
         model=preferred_model,
+        models=models,
         client=gemini_client,
         clients=gemini_clients,
         gateway=gateway,

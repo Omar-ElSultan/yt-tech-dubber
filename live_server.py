@@ -396,6 +396,8 @@ def create_live_app(
     """Create the FastAPI v2.1 app for Omar ElSultan dubber Desktop Studio & Chrome Extension."""
     configure_bundled_binaries()
     requested_dir = Path(output_dir).resolve()
+    use_persistence = requested_dir == DEFAULT_OUTPUT_DIR.resolve()
+    initial_dir = _load_persisted_output_dir(requested_dir) if use_persistence else requested_dir
     if gateway is not None:
         active_gateway = gateway
     elif manager is not None and manager.gateway is not None:
@@ -407,14 +409,19 @@ def create_live_app(
             ledger=UsageLedger(),
         )
     session_manager = manager or LiveSessionManager(
-        cache_root=requested_dir / "_live_cache",
+        cache_root=initial_dir / "_live_cache",
         gateway=active_gateway,
     )
-    jobs = job_manager or DownloadJobManager(session_manager=session_manager)
+    jobs = job_manager or DownloadJobManager(
+        session_manager=session_manager,
+        gateway=active_gateway,
+        cache_root=initial_dir / "_live_cache",
+        output_dir=initial_dir,
+    )
+    if job_manager is not None:
+        jobs.load_manifests_from_disk(initial_dir)
     deps = dependency_manager or DependencyManager()
     config_lock = threading.Lock()
-    use_persistence = requested_dir == DEFAULT_OUTPUT_DIR.resolve()
-    initial_dir = _load_persisted_output_dir(requested_dir) if use_persistence else requested_dir
     state = {"output_dir": initial_dir}
 
     def _current_output_dir() -> Path:
@@ -541,6 +548,7 @@ def create_live_app(
             state["output_dir"] = candidate
         if use_persistence:
             _persist_output_dir(requested_dir, candidate)
+        jobs.load_manifests_from_disk(candidate)
         return {"output_dir": str(candidate)}
 
     @app.post("/api/system/pick-folder")

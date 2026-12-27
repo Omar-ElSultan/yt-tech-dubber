@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from src.audio import DEFAULT_MAX_SPEEDUP, fit_pcm_to_window
 from src.diagnostics import log_event, log_issue
 from src.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
 from src.llm_router import LLMRouter
@@ -28,8 +27,7 @@ from src.models import (
     TimedSegment,
     TranscriptCue,
 )
-from src.prompts import build_live_segment_prompts
-from src.sanitizer import sanitize_for_tts
+from src.segment_dubber import SegmentDubber
 from src.segment_store import SegmentStore, atomic_write_text
 from src.transcript import (
     extract_video_id,
@@ -41,7 +39,6 @@ from src.tts import (
     default_voice_for_env,
     format_speech_rate,
     parse_speech_rate_pct,
-    synthesize_speech,
 )
 
 DEFAULT_LIVE_CACHE_DIR = Path("outputs") / "_live_cache"
@@ -129,6 +126,15 @@ class LiveDubbingSession:
         self.cache_dir = Path(cache_root) / f"{video_id}_{cache_fingerprint}"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._store = SegmentStore(self.cache_dir)
+        self._dubber = SegmentDubber(
+            gateway=self._gateway,
+            store=self._store,
+            style=self.style,
+            voice=self.voice,
+            rate_pct=parse_speech_rate_pct(self.rate),
+            router=self._router,
+            auto_fit_duration=self._auto_fit_duration,
+        )
 
         self._lock = threading.Lock()
         self._demoted_providers: list[str] = []
@@ -226,22 +232,13 @@ class LiveDubbingSession:
         with self._lock:
             demoted_snapshot = list(self._demoted_providers)
         prev_context = self.segments[index - 1].text if index > 0 else ""
-        sys_prompt, usr_prompt = build_live_segment_prompts(
-            segment_text=seg.text,
-            style=self.style,
-            duration_sec=seg.duration,
-            previous_context=prev_context,
+        return self._dubber.translate(
+            seg,
+            previous_text=prev_context,
             target_chars=target_chars,
-        )
-        translation = self._router.generate(
-            sys_prompt,
-            usr_prompt,
             demoted_providers=demoted_snapshot,
+            cancel_event=self._stop_event,
         )
-        arabic_text = sanitize_for_tts(translation.text)
-        if not arabic_text:
-            raise RuntimeError(f"Empty Arabic translation returned for segment {index}.")
-        return arabic_text, translation.provider, translation.failures
 
     def _schedule_translation_locked(self, index: int) -> None:
         if index < 0 or index >= len(self.segments) or self._stop_event.is_set():
@@ -386,86 +383,34 @@ class LiveDubbingSession:
                 for failure in failures:
                     if failure.provider not in self._demoted_providers:
                         self._demoted_providers.append(failure.provider)
+                demoted_snapshot = list(self._demoted_providers)
                 # Once the first segment succeeds (provider demotions learned),
                 # translate the next few segments in parallel while TTS runs.
                 self._llm_primed = True
                 for ahead in range(index + 1, min(len(self.segments), index + 4)):
                     self._schedule_translation_locked(ahead)
 
-            eff_voice = locked_voice or self.voice
-            eff_model = locked_model
-
             if self._stop_event.is_set():
                 return
 
-            pcm_bytes, sample_rate, tts_meta = synthesize_speech(
-                arabic_text,
-                voice=eff_voice,
-                rate=self.rate,
-                style=self.style,
-                gateway=self._gateway,
+            prev_context = self.segments[index - 1].text if index > 0 else ""
+            dub_meta: dict[str, str] = {}
+            dubbed = self._dubber.dub(
+                seg,
+                previous_text=prev_context,
                 cancel_event=self._stop_event,
-                preferred_model=eff_model,
-                return_pcm=True,
+                pretranslated=(arabic_text, provider_name, failures),
+                preferred_voice=locked_voice,
+                preferred_model=locked_model,
+                demoted_providers=demoted_snapshot,
+                meta_out=dub_meta,
             )
 
             if self._stop_event.is_set():
                 return
 
-            winning_voice = (tts_meta.get("voice") or "").strip() or eff_voice
-            winning_model = (tts_meta.get("model") or "").strip()
-
-            raw_duration = (
-                (len(pcm_bytes) // 2) / float(sample_rate) if sample_rate > 0 else 0.0
-            )
-            window = seg.duration
-            if (
-                self._auto_fit_duration
-                and window > 0.0
-                and raw_duration > window * DEFAULT_MAX_SPEEDUP * 1.05
-                and not self._stop_event.is_set()
-            ):
-                target_chars = max(1, int(len(arabic_text) * (window / raw_duration) * 0.9))
-                try:
-                    short_text, short_provider, _short_failures = self._translate_segment(
-                        index,
-                        target_chars=target_chars,
-                    )
-                    if self._stop_event.is_set():
-                        return
-                    short_pcm, short_sr, short_meta = synthesize_speech(
-                        short_text,
-                        voice=winning_voice,
-                        rate=self.rate,
-                        style=self.style,
-                        gateway=self._gateway,
-                        cancel_event=self._stop_event,
-                        preferred_model=winning_model or eff_model,
-                        return_pcm=True,
-                    )
-                    if self._stop_event.is_set():
-                        return
-                    short_duration = (
-                        (len(short_pcm) // 2) / float(short_sr) if short_sr > 0 else 0.0
-                    )
-                    if short_pcm and (short_duration <= raw_duration or raw_duration <= 0.0):
-                        arabic_text = short_text
-                        provider_name = short_provider
-                        pcm_bytes = short_pcm
-                        sample_rate = short_sr
-                        tts_meta = short_meta
-                        winning_voice = (tts_meta.get("voice") or "").strip() or winning_voice
-                        winning_model = (tts_meta.get("model") or "").strip() or winning_model
-                except (FutureCancelledError, InterruptedError):
-                    raise
-                except Exception as exc:
-                    log_event(
-                        "realtime",
-                        f"Shortened re-synthesis skipped for segment {index}: {exc}",
-                        level="WARNING",
-                        extra={"video_id": self.video_id, "segment": index},
-                    )
-
+            winning_voice = (dub_meta.get("voice") or "").strip()
+            winning_model = (dub_meta.get("model") or "").strip()
             with self._lock:
                 lock_changed = False
                 if winning_voice and self._locked_voice != winning_voice:
@@ -487,29 +432,6 @@ class LiveDubbingSession:
                     lock_changed = True
                 if lock_changed:
                     self._save_voice_lock_locked()
-
-            if self._auto_fit_duration and pcm_bytes and not self._stop_event.is_set():
-                user_rate_pct = parse_speech_rate_pct(self.rate)
-                pcm_bytes, _fitted_duration = fit_pcm_to_window(
-                    pcm_bytes,
-                    sample_rate,
-                    target_s=window,
-                    user_rate_pct=user_rate_pct,
-                    max_speedup=DEFAULT_MAX_SPEEDUP,
-                )
-
-            if self._stop_event.is_set():
-                return
-
-            dubbed = self._store.save(
-                seg,
-                arabic_text=arabic_text,
-                pcm=pcm_bytes,
-                sample_rate=sample_rate,
-                provider=provider_name,
-                tts_model=winning_model,
-                voice=winning_voice,
-            )
 
             with self._lock:
                 slot = self._slots[index]
@@ -584,6 +506,7 @@ class LiveSessionManager:
             if gateway is not None
             else _wrap_injected_tts_clients(gemini_tts_client, gemini_tts_clients)
         )
+        self._has_custom_router_factory = router_factory is not None
         self._router_factory: Callable[[], LLMRouter] = (
             router_factory
             if router_factory is not None

@@ -456,13 +456,14 @@ def test_job_retry_endpoint_resumes_from_cache_and_keys_reset_sessions(
 
         llm_after_first = llm.calls
         tts_after_first = len(tts_calls)
-        assert len(sess_mgr._sessions) == 1
+        # Export runs on dedicated ExportJobRunner, never polluting LiveSessionManager
+        assert len(sess_mgr._sessions) == 0
 
-        # Retry resumes directly from cached dubbed segments
+        # Retry resumes the same job in-place directly from cached dubbed segments
         retry = client.post(f"/api/jobs/{job_id}/retry")
         assert retry.status_code == 200
         retried_id = retry.json()["job_id"]
-        assert retried_id != job_id
+        assert retried_id == job_id
         retried_done = _wait_job(client, retried_id)
         assert retried_done["stage"] == JobStage.DONE.value
         assert llm.calls == llm_after_first
@@ -470,6 +471,18 @@ def test_job_retry_endpoint_resumes_from_cache_and_keys_reset_sessions(
 
         # Unknown job retry -> 404
         assert client.post("/api/jobs/nonexistent99/retry").status_code == 404
+
+        # Open a live session so we can verify /api/system/keys closes stale live sessions
+        live_resp = client.post(
+            "/api/sessions",
+            json={
+                "url": "https://youtu.be/dQw4w9WgXcQ",
+                "style": "egyptian",
+                "voice": "Charon",
+            },
+        )
+        assert live_resp.status_code == 200
+        assert len(sess_mgr._sessions) == 1
 
         # Saving multiple Google AI Studio keys closes stale sessions, encrypts at rest, and updates count
         key_resp = client.post(
