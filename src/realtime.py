@@ -9,12 +9,12 @@ import queue
 import threading
 import time
 import uuid
-import wave
 from concurrent.futures import CancelledError as FutureCancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from src.audio import DEFAULT_MAX_SPEEDUP, fit_pcm_to_window
 from src.diagnostics import log_event, log_issue
 from src.gemini_gateway import GeminiGateway, RetryPolicy, UsageLedger
 from src.llm_router import LLMRouter
@@ -39,8 +39,8 @@ from src.transcript import (
 )
 from src.tts import (
     default_voice_for_env,
-    fit_audio_to_window,
     format_speech_rate,
+    parse_speech_rate_pct,
     synthesize_speech,
 )
 
@@ -217,7 +217,10 @@ class LiveDubbingSession:
         return self.segments[-1].index
 
     def _translate_segment(
-        self, index: int
+        self,
+        index: int,
+        *,
+        target_chars: int | None = None,
     ) -> tuple[str, str, tuple[ProviderFailure, ...]]:
         seg = self.segments[index]
         with self._lock:
@@ -228,6 +231,7 @@ class LiveDubbingSession:
             style=self.style,
             duration_sec=seg.duration,
             previous_context=prev_context,
+            target_chars=target_chars,
         )
         translation = self._router.generate(
             sys_prompt,
@@ -410,6 +414,58 @@ class LiveDubbingSession:
 
             winning_voice = (tts_meta.get("voice") or "").strip() or eff_voice
             winning_model = (tts_meta.get("model") or "").strip()
+
+            raw_duration = (
+                (len(pcm_bytes) // 2) / float(sample_rate) if sample_rate > 0 else 0.0
+            )
+            window = seg.duration
+            if (
+                self._auto_fit_duration
+                and window > 0.0
+                and raw_duration > window * DEFAULT_MAX_SPEEDUP * 1.05
+                and not self._stop_event.is_set()
+            ):
+                target_chars = max(1, int(len(arabic_text) * (window / raw_duration) * 0.9))
+                try:
+                    short_text, short_provider, _short_failures = self._translate_segment(
+                        index,
+                        target_chars=target_chars,
+                    )
+                    if self._stop_event.is_set():
+                        return
+                    short_pcm, short_sr, short_meta = synthesize_speech(
+                        short_text,
+                        voice=winning_voice,
+                        rate=self.rate,
+                        style=self.style,
+                        gateway=self._gateway,
+                        cancel_event=self._stop_event,
+                        preferred_model=winning_model or eff_model,
+                        return_pcm=True,
+                    )
+                    if self._stop_event.is_set():
+                        return
+                    short_duration = (
+                        (len(short_pcm) // 2) / float(short_sr) if short_sr > 0 else 0.0
+                    )
+                    if short_pcm and (short_duration <= raw_duration or raw_duration <= 0.0):
+                        arabic_text = short_text
+                        provider_name = short_provider
+                        pcm_bytes = short_pcm
+                        sample_rate = short_sr
+                        tts_meta = short_meta
+                        winning_voice = (tts_meta.get("voice") or "").strip() or winning_voice
+                        winning_model = (tts_meta.get("model") or "").strip() or winning_model
+                except (FutureCancelledError, InterruptedError):
+                    raise
+                except Exception as exc:
+                    log_event(
+                        "realtime",
+                        f"Shortened re-synthesis skipped for segment {index}: {exc}",
+                        level="WARNING",
+                        extra={"video_id": self.video_id, "segment": index},
+                    )
+
             with self._lock:
                 lock_changed = False
                 if winning_voice and self._locked_voice != winning_voice:
@@ -432,6 +488,19 @@ class LiveDubbingSession:
                 if lock_changed:
                     self._save_voice_lock_locked()
 
+            if self._auto_fit_duration and pcm_bytes and not self._stop_event.is_set():
+                user_rate_pct = parse_speech_rate_pct(self.rate)
+                pcm_bytes, _fitted_duration = fit_pcm_to_window(
+                    pcm_bytes,
+                    sample_rate,
+                    target_s=window,
+                    user_rate_pct=user_rate_pct,
+                    max_speedup=DEFAULT_MAX_SPEEDUP,
+                )
+
+            if self._stop_event.is_set():
+                return
+
             dubbed = self._store.save(
                 seg,
                 arabic_text=arabic_text,
@@ -441,41 +510,6 @@ class LiveDubbingSession:
                 tts_model=winning_model,
                 voice=winning_voice,
             )
-
-            if self._auto_fit_duration:
-                before_size = dubbed.audio_path.stat().st_size
-                before_duration = dubbed.audio_duration
-                fitted_duration = fit_audio_to_window(
-                    dubbed.audio_path, target_duration=seg.duration
-                )
-                if self._stop_event.is_set():
-                    return
-                if (
-                    dubbed.audio_path.exists()
-                    and (
-                        dubbed.audio_path.stat().st_size != before_size
-                        or abs(fitted_duration - before_duration) > 1e-4
-                    )
-                ):
-                    fitted_pcm = b""
-                    fitted_sr = sample_rate
-                    with wave.open(str(dubbed.audio_path), "rb") as wf:
-                        if wf.getnchannels() == 1 and wf.getsampwidth() == 2:
-                            fitted_sr = wf.getframerate()
-                            fitted_pcm = wf.readframes(wf.getnframes())
-                    if fitted_pcm:
-                        dubbed = self._store.save(
-                            seg,
-                            arabic_text=arabic_text,
-                            pcm=fitted_pcm,
-                            sample_rate=fitted_sr,
-                            provider=provider_name,
-                            tts_model=winning_model,
-                            voice=winning_voice,
-                        )
-
-            if self._stop_event.is_set():
-                return
 
             with self._lock:
                 slot = self._slots[index]

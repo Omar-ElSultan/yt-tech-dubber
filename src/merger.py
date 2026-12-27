@@ -9,8 +9,9 @@ import subprocess
 import threading
 import time
 import wave
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -23,6 +24,20 @@ _CHUNK_FRAMES = TIMELINE_SAMPLE_RATE * 10
 _MAX_SILENCE_CHUNK_FRAMES = TIMELINE_SAMPLE_RATE * 4
 _MP4_COMPATIBLE_VCODECS = frozenset({"h264", "hevc", "av1", "mpeg4"})
 _WEBM_COMPATIBLE_VCODECS = frozenset({"vp9", "vp8", "av1"})
+PUSH_GAP_SECONDS = 0.05
+MAX_CUMULATIVE_DRIFT_SECONDS = 2.0
+TRUNCATE_FADE_OUT_SECONDS = 0.15
+DUB_LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"
+
+
+@dataclass(frozen=True)
+class AlignReport:
+    """Timeline alignment and drift report produced by build_aligned_dub_track."""
+
+    path: Path
+    max_drift_s: float
+    pushed_segments: int
+    truncated_segments: int
 
 
 class MergeError(RuntimeError):
@@ -304,6 +319,22 @@ def _write_silence(wf: wave.Wave_write, frame_count: int) -> None:
         remaining -= take
 
 
+def _truncate_with_fade_out(
+    pcm: np.ndarray,
+    max_frames: int,
+    fade_frames: int,
+) -> np.ndarray:
+    """Truncate mono int16 PCM to max_frames with a smooth linear fade-out on the tail."""
+    if max_frames <= 0 or pcm.size == 0:
+        return np.zeros(0, dtype=np.int16)
+    trimmed = pcm[:max_frames].astype(np.float32, copy=True)
+    fade_len = min(max(0, fade_frames), trimmed.size)
+    if fade_len > 0:
+        ramp = np.linspace(1.0, 0.0, fade_len, endpoint=True, dtype=np.float32)
+        trimmed[-fade_len:] *= ramp
+    return np.clip(np.rint(trimmed), -32768, 32767).astype(np.int16)
+
+
 def build_aligned_dub_track(
     segments: list[DubbedSegment],
     total_duration: float,
@@ -312,77 +343,179 @@ def build_aligned_dub_track(
     sample_rate: int = TIMELINE_SAMPLE_RATE,
     ffmpeg_bin: str | None = None,
     cancel_event: threading.Event | None = None,
-) -> Path:
+    overlap_policy: Literal["push", "mix"] = "push",
+) -> AlignReport:
     """Assemble timestamped dubbed segments into a sample-accurate mono 16-bit WAV timeline.
 
-    Uses streaming overlap-add with O(1) memory bounded by the current active tail.
+    In default ``push`` mode, voices never overlap: each segment begins at
+    ``max(seg.start, prev_end + 0.05)``, and if cumulative drift exceeds 2.0s the segment tail
+    is truncated with a 150ms linear fade-out to re-sync at the next segment.
     """
+    if overlap_policy not in ("push", "mix"):
+        raise ValueError(f"Unsupported overlap_policy: {overlap_policy!r}. Use 'push' or 'mix'.")
+
     out_path = Path(output_wav)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ordered = sorted(segments, key=lambda s: (s.start, s.index))
     target_frames = max(0, int(round(max(0.0, float(total_duration)) * sample_rate)))
 
+    if overlap_policy == "push":
+        gap_frames = int(round(PUSH_GAP_SECONDS * sample_rate))
+        fade_frames = int(round(TRUNCATE_FADE_OUT_SECONDS * sample_rate))
+        max_drift_frames = int(round(MAX_CUMULATIVE_DRIFT_SECONDS * sample_rate))
+        written_frames = 0
+        prev_end_frame: int | None = None
+        max_drift_s = 0.0
+        pushed_segments = 0
+        truncated_segments = 0
+
+        try:
+            with wave.open(str(out_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(_SAMPLE_WIDTH_BYTES)
+                wf.setframerate(sample_rate)
+
+                for idx, seg in enumerate(ordered):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise MergeCancelledError("Timeline assembly cancelled.")
+                    seg_pcm = _decode_segment_pcm(
+                        Path(seg.audio_path),
+                        sample_rate=sample_rate,
+                        ffmpeg_bin=ffmpeg_bin,
+                    )
+                    if seg_pcm.size == 0:
+                        continue
+
+                    ideal_start_frame = max(0, int(round(float(seg.start) * sample_rate)))
+                    if prev_end_frame is None:
+                        placed_start_frame = ideal_start_frame
+                    else:
+                        placed_start_frame = max(ideal_start_frame, prev_end_frame + gap_frames)
+
+                    start_drift_frames = placed_start_frame - ideal_start_frame
+                    if start_drift_frames > 0:
+                        pushed_segments += 1
+                        start_drift_s = start_drift_frames / float(sample_rate)
+                        if start_drift_s > max_drift_s:
+                            max_drift_s = start_drift_s
+
+                    if idx + 1 < len(ordered):
+                        next_ideal_start_frame = max(
+                            0, int(round(float(ordered[idx + 1].start) * sample_rate))
+                        )
+                        projected_end_frame = placed_start_frame + seg_pcm.size
+                        projected_next_drift_frames = (
+                            projected_end_frame + gap_frames - next_ideal_start_frame
+                        )
+                        if (
+                            start_drift_frames > max_drift_frames
+                            or projected_next_drift_frames > max_drift_frames
+                        ):
+                            target_end_frame = next_ideal_start_frame - gap_frames
+                            keep_frames = target_end_frame - placed_start_frame
+                            if keep_frames <= 0:
+                                cap_frames = (
+                                    next_ideal_start_frame + max_drift_frames - gap_frames
+                                ) - placed_start_frame
+                                keep_frames = max(min(seg_pcm.size, fade_frames), cap_frames)
+                            if 0 < keep_frames < seg_pcm.size:
+                                seg_pcm = _truncate_with_fade_out(seg_pcm, keep_frames, fade_frames)
+                                truncated_segments += 1
+
+                    if placed_start_frame > written_frames:
+                        _write_silence(wf, placed_start_frame - written_frames)
+                        written_frames = placed_start_frame
+
+                    for offset in range(0, seg_pcm.size, _CHUNK_FRAMES):
+                        chunk = seg_pcm[offset : offset + _CHUNK_FRAMES]
+                        wf.writeframes(chunk.tobytes())
+                    written_frames += seg_pcm.size
+                    prev_end_frame = written_frames
+
+                if target_frames > written_frames:
+                    _write_silence(wf, target_frames - written_frames)
+        except MergeCancelledError:
+            out_path.unlink(missing_ok=True)
+            raise
+
+        return AlignReport(
+            path=out_path,
+            max_drift_s=round(max_drift_s, 3),
+            pushed_segments=pushed_segments,
+            truncated_segments=truncated_segments,
+        )
+
+    # Explicit legacy "mix" overlap-add mode
     pending_tail = np.zeros(0, dtype=np.int32)
     written_frames = 0
 
-    with wave.open(str(out_path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(_SAMPLE_WIDTH_BYTES)
-        wf.setframerate(sample_rate)
+    try:
+        with wave.open(str(out_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(_SAMPLE_WIDTH_BYTES)
+            wf.setframerate(sample_rate)
 
-        for seg in ordered:
-            if cancel_event is not None and cancel_event.is_set():
-                raise MergeCancelledError("Timeline assembly cancelled.")
-            seg_pcm = _decode_segment_pcm(
-                Path(seg.audio_path),
-                sample_rate=sample_rate,
-                ffmpeg_bin=ffmpeg_bin,
-            )
-            if seg_pcm.size == 0:
-                continue
+            for seg in ordered:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise MergeCancelledError("Timeline assembly cancelled.")
+                seg_pcm = _decode_segment_pcm(
+                    Path(seg.audio_path),
+                    sample_rate=sample_rate,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+                if seg_pcm.size == 0:
+                    continue
 
-            start_frame = max(0, int(round(float(seg.start) * sample_rate)))
+                start_frame = max(0, int(round(float(seg.start) * sample_rate)))
 
-            if start_frame > written_frames:
-                gap_needed = start_frame - written_frames
-                if pending_tail.size > 0:
-                    flush_count = min(gap_needed, pending_tail.size)
-                    clipped = np.clip(pending_tail[:flush_count], -32768, 32767).astype(np.int16)
-                    wf.writeframes(clipped.tobytes())
-                    pending_tail = pending_tail[flush_count:]
-                    written_frames += flush_count
-                    gap_needed -= flush_count
-                if gap_needed > 0:
-                    _write_silence(wf, gap_needed)
-                    written_frames += gap_needed
+                if start_frame > written_frames:
+                    gap_needed = start_frame - written_frames
+                    if pending_tail.size > 0:
+                        flush_count = min(gap_needed, pending_tail.size)
+                        clipped = np.clip(pending_tail[:flush_count], -32768, 32767).astype(np.int16)
+                        wf.writeframes(clipped.tobytes())
+                        pending_tail = pending_tail[flush_count:]
+                        written_frames += flush_count
+                        gap_needed -= flush_count
+                    if gap_needed > 0:
+                        _write_silence(wf, gap_needed)
+                        written_frames += gap_needed
 
-            offset = max(0, start_frame - written_frames)
-            if offset > 0 and pending_tail.size > offset:
-                flush_prefix = np.clip(pending_tail[:offset], -32768, 32767).astype(np.int16)
-                wf.writeframes(flush_prefix.tobytes())
-                pending_tail = pending_tail[offset:]
-                written_frames += offset
+                offset = max(0, start_frame - written_frames)
+                if offset > 0 and pending_tail.size > offset:
+                    flush_prefix = np.clip(pending_tail[:offset], -32768, 32767).astype(np.int16)
+                    wf.writeframes(flush_prefix.tobytes())
+                    pending_tail = pending_tail[offset:]
+                    written_frames += offset
 
-            seg_i32 = seg_pcm.astype(np.int32)
-            needed_len = max(pending_tail.size, seg_i32.size)
-            if needed_len > pending_tail.size:
-                expanded = np.zeros(needed_len, dtype=np.int32)
-                if pending_tail.size > 0:
-                    expanded[: pending_tail.size] = pending_tail
-                pending_tail = expanded
-            pending_tail[: seg_i32.size] += seg_i32
+                seg_i32 = seg_pcm.astype(np.int32)
+                needed_len = max(pending_tail.size, seg_i32.size)
+                if needed_len > pending_tail.size:
+                    expanded = np.zeros(needed_len, dtype=np.int32)
+                    if pending_tail.size > 0:
+                        expanded[: pending_tail.size] = pending_tail
+                    pending_tail = expanded
+                pending_tail[: seg_i32.size] += seg_i32
 
-        while pending_tail.size > 0:
-            take = min(pending_tail.size, _CHUNK_FRAMES)
-            clipped = np.clip(pending_tail[:take], -32768, 32767).astype(np.int16)
-            wf.writeframes(clipped.tobytes())
-            pending_tail = pending_tail[take:]
-            written_frames += take
+            while pending_tail.size > 0:
+                take = min(pending_tail.size, _CHUNK_FRAMES)
+                clipped = np.clip(pending_tail[:take], -32768, 32767).astype(np.int16)
+                wf.writeframes(clipped.tobytes())
+                pending_tail = pending_tail[take:]
+                written_frames += take
 
-        if target_frames > written_frames:
-            _write_silence(wf, target_frames - written_frames)
+            if target_frames > written_frames:
+                _write_silence(wf, target_frames - written_frames)
+    except MergeCancelledError:
+        out_path.unlink(missing_ok=True)
+        raise
 
-    return out_path
+    return AlignReport(
+        path=out_path,
+        max_drift_s=0.0,
+        pushed_segments=0,
+        truncated_segments=0,
+    )
 
 
 def _run_ffmpeg_atomic(
@@ -500,14 +633,15 @@ def export_dubbed_audio(
     ffmpeg_bin: str | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Path:
-    """Encode the assembled Arabic dubbing WAV timeline into MP3, M4A, OPUS, or WAV."""
+    """Encode the assembled Arabic dubbing WAV timeline into MP3, M4A, OPUS, or WAV with loudnorm."""
     src = Path(dub_wav_path)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if not src.exists():
         raise MergeError(f"Aligned dub WAV not found: {src}")
 
-    if output_format == OutputFormat.WAV:
+    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if output_format == OutputFormat.WAV and not ffmpeg:
         if src.resolve() == out.resolve():
             return out
         try:
@@ -518,17 +652,32 @@ def export_dubbed_audio(
         except Exception as exc:
             raise MergeError(f"Failed to copy WAV export: {exc}") from exc
 
-    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
     if not ffmpeg:
         raise MergeError("ffmpeg is required to export dubbed audio but was not found on PATH.")
 
     cmd = [ffmpeg, "-y", "-i", str(src)]
     if output_format == OutputFormat.MP3:
-        cmd.extend(["-codec:a", "libmp3lame", "-qscale:a", "2"])
+        cmd.extend(
+            ["-af", f"{DUB_LOUDNORM_FILTER},aresample=48000", "-codec:a", "libmp3lame", "-qscale:a", "2"]
+        )
     elif output_format == OutputFormat.M4A:
-        cmd.extend(["-codec:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
+        cmd.extend(
+            [
+                "-af", f"{DUB_LOUDNORM_FILTER},aresample=48000",
+                "-codec:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            ]
+        )
     elif output_format == OutputFormat.OPUS:
-        cmd.extend(["-codec:a", "libopus", "-b:a", "160k"])
+        cmd.extend(
+            ["-af", f"{DUB_LOUDNORM_FILTER},aresample=48000", "-codec:a", "libopus", "-b:a", "160k"]
+        )
+    elif output_format == OutputFormat.WAV:
+        cmd.extend(
+            [
+                "-af", f"{DUB_LOUDNORM_FILTER},aresample={TIMELINE_SAMPLE_RATE}",
+                "-codec:a", "pcm_s16le",
+            ]
+        )
     else:
         raise MergeError(f"Unsupported audio export format: {output_format.value}")
 
@@ -598,15 +747,17 @@ def merge_video_and_dub(
         duck_gain = clamped_duck / 100.0
         filter_expr = (
             f"[0:a:0]volume={duck_gain:.3f}[orig];"
-            "[1:a:0]volume=1.0[dub];"
+            f"[1:a:0]{DUB_LOUDNORM_FILTER},aresample=48000,volume=1.0[dub];"
             "[orig][dub]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,"
             "alimiter=limit=0.98:attack=5:release=50[aout]"
         )
         cmd.extend(["-filter_complex", filter_expr, "-map", "0:v:0", "-map", "[aout]"])
     elif effective_mode == AudioMixMode.DUAL_TRACK:
+        filter_expr = f"[1:a:0]{DUB_LOUDNORM_FILTER},aresample=48000[dub]"
         cmd.extend(
             [
-                "-map", "0:v:0", "-map", "1:a:0", "-map", "0:a:0",
+                "-filter_complex", filter_expr,
+                "-map", "0:v:0", "-map", "[dub]", "-map", "0:a:0",
                 "-disposition:a:0", "default",
                 "-disposition:a:1", "0",
                 "-metadata:s:a:1", "language=eng",
@@ -614,7 +765,8 @@ def merge_video_and_dub(
             ]
         )
     else:
-        cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+        filter_expr = f"[1:a:0]{DUB_LOUDNORM_FILTER},aresample=48000[dub]"
+        cmd.extend(["-filter_complex", filter_expr, "-map", "0:v:0", "-map", "[dub]"])
 
     cmd.extend([*audio_codec_args, *arabic_audio_meta])
 

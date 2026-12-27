@@ -363,8 +363,9 @@ def test_live_session_auto_fit_recomputes_store_integrity_and_hits_cache_on_relo
             self.calls += 1
             return "شرح طويل نسبياً عشان يتم تسريعه بواسطة fit_audio_to_window."
 
-    # 3.0s audio for a 2.0s segment window -> triggers fit_audio_to_window atempo
-    long_pcm = _sample_pcm(duration_sec=3.0)
+    # 2.4s audio for a 2.0s segment window -> triggers single-pass fit_pcm_to_window atempo
+    # without crossing the 2.0 * 1.25 * 1.05 = 2.625s shortened re-translation threshold.
+    long_pcm = _sample_pcm(duration_sec=2.4)
     tts_calls: list[int] = []
     llm = _StubLLM()
     cues = [TranscriptCue(text="Short two second cue.", start=0.0, duration=2.0)]
@@ -384,7 +385,7 @@ def test_live_session_auto_fit_recomputes_store_integrity_and_hits_cache_on_relo
         )
         seg1 = sess1.get_segment(0, timeout=15.0)
         assert seg1.audio_path.suffix == ".wav"
-        assert seg1.audio_duration < 2.95
+        assert seg1.audio_duration < 2.30
         assert len(tts_calls) == 1
     finally:
         mgr1.close_all()

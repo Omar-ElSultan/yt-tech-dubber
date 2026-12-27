@@ -17,6 +17,7 @@ from src.diagnostics import log_event, log_issue
 from src.downloader import DownloadCancelledError, download_source_video
 from src.gemini_gateway import GeminiGateway, UsageLedger
 from src.merger import (
+    AlignReport,
     MergeCancelledError,
     build_aligned_dub_track,
     export_dubbed_audio,
@@ -274,7 +275,7 @@ class DownloadJobManager:
         gateway: GeminiGateway | None = None,
         download_fn: Callable[..., Path] = download_source_video,
         remux_fn: Callable[..., Path] = remux_video_container,
-        build_track_fn: Callable[..., Path] = build_aligned_dub_track,
+        build_track_fn: Callable[..., AlignReport | Path] = build_aligned_dub_track,
         merge_fn: Callable[..., Path] = merge_video_and_dub,
         export_audio_fn: Callable[..., Path] = export_dubbed_audio,
         probe_media_fn: Callable[[Path | str], dict[str, Any]] = probe_media_streams,

@@ -35,9 +35,21 @@ def build_live_segment_prompts(
     *,
     duration_sec: float,
     previous_context: str = "",
+    target_chars: int | None = None,
 ) -> tuple[str, str]:
     """Return (system_prompt, user_prompt) for a short, time-aligned live YouTube dubbing segment."""
     approx_words = max(12, int(round(duration_sec * 2.4)))
+    length_rule = ""
+    short_hint = ""
+    if target_chars is not None and target_chars > 0:
+        budget = max(20, int(target_chars))
+        length_rule = (
+            f"\n- STRICT LENGTH BUDGET: Keep the entire spoken Arabic script concise and within "
+            f"approximately {budget} characters max (tighten phrasing and remove filler words "
+            f"while preserving every key technical fact and keeping English technical terms verbatim)."
+        )
+        short_hint = f" (concise version: stay within ~{budget} characters)"
+
     pacing_rule = (
         "MODE: Real-Time Synced YouTube Voice-Over Segment.\n"
         f"This segment corresponds to roughly {duration_sec:.1f} seconds of live video playback "
@@ -45,6 +57,7 @@ def build_live_segment_prompts(
         "- Do NOT add greetings, intros, or wrap-ups unless the speaker actually says them in this exact snippet.\n"
         "- Preserve every technical detail and keep ALL English technical/AI/product terms VERBATIM in English Latin letters.\n"
         "- Output PLAIN TEXT ONLY ready to be spoken aloud immediately."
+        f"{length_rule}"
     )
 
     system_prompt = "\n\n".join(
@@ -64,7 +77,7 @@ def build_live_segment_prompts(
 
     user_prompt = (
         f"{context_block}"
-        "Translate ONLY the following live English segment into natural spoken Arabic "
+        f"Translate ONLY the following live English segment into natural spoken Arabic{short_hint} "
         "(keeping ALL English technical terms in English Latin letters, plain text only):\n\n"
         f"{segment_text.strip()}"
     )
