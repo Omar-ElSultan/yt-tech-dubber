@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import shutil
 import threading
 import time
@@ -13,6 +15,7 @@ from urllib.parse import quote
 
 from src.diagnostics import log_event, log_issue
 from src.downloader import DownloadCancelledError, download_source_video
+from src.gemini_gateway import GeminiGateway, UsageLedger
 from src.merger import (
     MergeCancelledError,
     build_aligned_dub_track,
@@ -24,17 +27,34 @@ from src.merger import (
 )
 from src.models import (
     AUDIO_OUTPUT_FORMATS,
+    ArabicStyle,
     AudioMixMode,
     DownloadMergeRequest,
     DubbedSegment,
     ExportKind,
     JobStage,
     OutputFormat,
+    TimedSegment,
+    TranscriptCue,
     VIDEO_OUTPUT_FORMATS,
 )
-from src.realtime import LiveSessionManager
-from src.transcript import extract_video_id, fetch_video_title
-from src.tts import default_voice_for_env, parse_speech_rate_pct, slugify_filename
+from src.realtime import DEFAULT_LIVE_CACHE_DIR, LiveSessionManager, WINDOW_PROFILES
+from src.secrets_store import get_gemini_api_keys
+from src.segment_store import SegmentStore
+from src.transcript import (
+    extract_video_id,
+    fetch_transcript_cues,
+    fetch_video_title,
+    group_cues_into_segments,
+)
+from src.tts import (
+    DEFAULT_GEMINI_TTS_MODEL,
+    GEMINI_TTS_FALLBACK_MODELS,
+    default_voice_for_env,
+    format_speech_rate,
+    parse_speech_rate_pct,
+    slugify_filename,
+)
 
 LIBRARY_MEDIA_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".wav", ".opus", ".srt", ".txt"}
@@ -42,6 +62,84 @@ LIBRARY_MEDIA_EXTENSIONS: frozenset[str] = frozenset(
 _VIDEO_EXTS = frozenset({".mp4", ".mkv", ".webm"})
 _AUDIO_EXTS = frozenset({".mp3", ".m4a", ".wav", ".opus"})
 _MAX_RETAINED_JOBS = 100
+DEFAULT_GEMINI_TTS_DAILY_LIMIT = 10
+
+
+@dataclass(frozen=True)
+class QuotaPreflight:
+    """Estimated TTS request demand versus remaining daily capacity for an export job."""
+
+    segments_total: int
+    segments_cached: int
+    tts_requests_needed: int
+    tts_capacity_remaining: int
+    sufficient: bool
+    message_ar: str
+
+
+def get_tts_daily_limit() -> int:
+    """Read GEMINI_TTS_DAILY_LIMIT from the environment (default 10)."""
+    raw = (os.environ.get("GEMINI_TTS_DAILY_LIMIT") or "").strip()
+    if not raw:
+        return DEFAULT_GEMINI_TTS_DAILY_LIMIT
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_GEMINI_TTS_DAILY_LIMIT
+
+
+def _tts_model_chain() -> list[str]:
+    primary = (os.environ.get("GEMINI_TTS_MODEL") or DEFAULT_GEMINI_TTS_MODEL).strip()
+    return [primary] + [m for m in GEMINI_TTS_FALLBACK_MODELS if m != primary]
+
+
+def _export_cache_dir(
+    cache_root: Path,
+    video_id: str,
+    style: ArabicStyle,
+    voice: str,
+    formatted_rate: str,
+) -> Path:
+    cache_fingerprint = hashlib.sha1(
+        f"{video_id}|export|{style.value}|{voice}|{formatted_rate}".encode("utf-8")
+    ).hexdigest()[:12]
+    return Path(cache_root) / f"{video_id}_{cache_fingerprint}"
+
+
+def _build_preflight_message_ar(
+    *,
+    segments_total: int,
+    segments_cached: int,
+    tts_requests_needed: int,
+    tts_capacity_remaining: int,
+    sufficient: bool,
+) -> str:
+    if segments_total == 0:
+        return "لم يتم العثور على مقاطع قابلة للدبلجة لهذا الفيديو."
+    if tts_requests_needed == 0:
+        return (
+            f"جميع المقاطع ({segments_cached} من {segments_total}) محفوظة مسبقاً — "
+            "لن يتم استهلاك أي طلبات صوت جديدة."
+        )
+    cached_clause = (
+        f" ({segments_cached} من {segments_total} محفوظ مسبقاً)" if segments_cached > 0 else ""
+    )
+    if sufficient:
+        return (
+            f"الحصة المتبقية كافية: يحتاج الفيديو {tts_requests_needed} طلب صوت"
+            f"{cached_clause}، والمتبقي اليوم {tts_capacity_remaining} طلب."
+        )
+    if tts_capacity_remaining <= 0:
+        return (
+            f"تحذير الحصة: يحتاج الفيديو {tts_requests_needed} طلب صوت{cached_clause}، "
+            "لكن المتبقي اليوم 0 طلب. أضف مفتاح Google AI Studio احتياطي من الإعدادات "
+            "أو أعد المحاولة بعد تجديد الحصة."
+        )
+    return (
+        f"تحذير الحصة: يحتاج الفيديو {tts_requests_needed} طلب صوت{cached_clause}، "
+        f"لكن المتبقي اليوم {tts_capacity_remaining} طلب فقط. "
+        "قد يتوقف التصدير قبل الاكتمال — أضف مفتاح Google AI Studio احتياطي لمضاعفة الحصة."
+    )
 
 
 class JobCancelledError(RuntimeError):
@@ -95,6 +193,8 @@ class _JobRecord:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    preflight_warning: str | None = None
+    prefetched_cues: list[TranscriptCue] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -171,6 +271,7 @@ class DownloadJobManager:
         self,
         *,
         session_manager: LiveSessionManager,
+        gateway: GeminiGateway | None = None,
         download_fn: Callable[..., Path] = download_source_video,
         remux_fn: Callable[..., Path] = remux_video_container,
         build_track_fn: Callable[..., Path] = build_aligned_dub_track,
@@ -180,6 +281,7 @@ class DownloadJobManager:
         title_fn: Callable[[str], str] = fetch_video_title,
     ) -> None:
         self._session_manager = session_manager
+        self._gateway = gateway
         self._download_fn = download_fn
         self._remux_fn = remux_fn
         self._build_track_fn = build_track_fn
@@ -192,6 +294,115 @@ class DownloadJobManager:
         self._jobs: dict[str, _JobRecord] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._reserved_stems: set[Path] = set()
+        self._pending_cues: dict[str, list[TranscriptCue]] = {}
+
+    def _active_gateway(self) -> GeminiGateway:
+        if self._gateway is not None:
+            return self._gateway
+        sess_gw = getattr(self._session_manager, "gateway", None)
+        if sess_gw is not None:
+            return sess_gw
+        return GeminiGateway(
+            keys=get_gemini_api_keys(load_env=False),
+            ledger=UsageLedger(persist=False),
+        )
+
+    def _lookup_existing_export_session(
+        self,
+        dedup_key: tuple[str, str, str, str, str],
+    ) -> Any:
+        sm_lock = getattr(self._session_manager, "_lock", None)
+        key_map = getattr(self._session_manager, "_key_to_session_id", None)
+        sessions = getattr(self._session_manager, "_sessions", None)
+        if sm_lock is None or key_map is None or sessions is None:
+            return None
+        with sm_lock:
+            existing_id = key_map.get(dedup_key)
+            if existing_id:
+                return sessions.get(existing_id)
+        return None
+
+    def preflight(self, request: DownloadMergeRequest) -> QuotaPreflight:
+        """Estimate required TTS requests vs remaining daily capacity without burning quota."""
+        validate_export_request(request)
+        daily_limit = get_tts_daily_limit()
+        capacity = self._active_gateway().available_tts_capacity(
+            _tts_model_chain(), daily_limit
+        )
+
+        if request.export_kind == ExportKind.VIDEO_ONLY:
+            return QuotaPreflight(
+                segments_total=0,
+                segments_cached=0,
+                tts_requests_needed=0,
+                tts_capacity_remaining=capacity,
+                sufficient=True,
+                message_ar="تصدير الفيديو الأصلي لا يستهلك من حصة توليد الصوت.",
+            )
+
+        video_id = extract_video_id(request.url)
+        resolved_voice = (request.voice or "").strip() or default_voice_for_env()
+        formatted_rate = format_speech_rate(request.rate)
+        dedup_key = (
+            video_id,
+            "export",
+            request.style.value,
+            resolved_voice,
+            formatted_rate,
+        )
+
+        existing_session = self._lookup_existing_export_session(dedup_key)
+        segments: list[TimedSegment]
+        if existing_session is not None:
+            segments = list(existing_session.segments)
+            cache_dir = Path(existing_session.cache_dir)
+        else:
+            api_cls = getattr(self._session_manager, "_transcript_api_cls", None)
+            fetched_cues = fetch_transcript_cues(video_id, api_cls=api_cls)
+            with self._lock:
+                if len(self._pending_cues) >= 8:
+                    self._pending_cues.clear()
+                self._pending_cues[video_id] = list(fetched_cues)
+            profile_cfg = WINDOW_PROFILES["export"]
+            segments = group_cues_into_segments(
+                fetched_cues,
+                min_window_sec=float(profile_cfg["min_window_sec"]),
+                max_window_sec=float(profile_cfg["max_window_sec"]),
+                max_chars=int(profile_cfg["max_chars"]),
+            )
+            cache_root = Path(
+                getattr(self._session_manager, "_cache_root", DEFAULT_LIVE_CACHE_DIR)
+            )
+            cache_dir = _export_cache_dir(
+                cache_root, video_id, request.style, resolved_voice, formatted_rate
+            )
+
+        segments_total = len(segments)
+        segments_cached = 0
+        if segments_total > 0 and cache_dir.exists():
+            store = SegmentStore(cache_dir)
+            for seg in segments:
+                # Only validate segments whose commit marker exists; never touch in-flight WAV writes.
+                if store.meta_path(seg.index).exists() and store.load(seg) is not None:
+                    segments_cached += 1
+
+        tts_requests_needed = max(0, segments_total - segments_cached)
+        sufficient = (tts_requests_needed == 0) or (capacity >= tts_requests_needed)
+        message_ar = _build_preflight_message_ar(
+            segments_total=segments_total,
+            segments_cached=segments_cached,
+            tts_requests_needed=tts_requests_needed,
+            tts_capacity_remaining=capacity,
+            sufficient=sufficient,
+        )
+        return QuotaPreflight(
+            segments_total=segments_total,
+            segments_cached=segments_cached,
+            tts_requests_needed=tts_requests_needed,
+            tts_capacity_remaining=capacity,
+            sufficient=sufficient,
+            message_ar=message_ar,
+        )
 
     def _prune_old_jobs_locked(self) -> None:
         if len(self._jobs) <= _MAX_RETAINED_JOBS:
@@ -224,11 +435,36 @@ class DownloadJobManager:
         validate_export_request(request)
         video_id = extract_video_id(request.url)
         job_id = uuid.uuid4().hex[:12]
-        record = _JobRecord(job_id=job_id, request=request, video_id=video_id)
+
+        initial_message = "في قائمة الانتظار"
+        preflight_warning: str | None = None
+        prefetched_cues: list[TranscriptCue] | None = None
+        try:
+            pf = self.preflight(request)
+            with self._lock:
+                prefetched_cues = self._pending_cues.pop(video_id, None)
+            if not pf.sufficient and pf.message_ar:
+                preflight_warning = pf.message_ar
+                initial_message = pf.message_ar
+        except Exception:
+            # Never block job creation on preflight lookup failures;
+            # the background worker will surface transcript/runtime errors cleanly.
+            with self._lock:
+                self._pending_cues.pop(video_id, None)
+
+        record = _JobRecord(
+            job_id=job_id,
+            request=request,
+            video_id=video_id,
+            message=initial_message,
+            preflight_warning=preflight_warning,
+            prefetched_cues=prefetched_cues,
+        )
 
         with self._lock:
             self._prune_old_jobs_locked()
             self._jobs[job_id] = record
+            initial_snapshot = record.to_dict()
 
         worker = threading.Thread(
             target=self._run_job,
@@ -239,7 +475,7 @@ class DownloadJobManager:
         with self._lock:
             self._threads[job_id] = worker
         worker.start()
-        return record.to_dict()
+        return initial_snapshot
 
     def _update(
         self,
@@ -282,15 +518,18 @@ class DownloadJobManager:
         check = cancel_check or (lambda: self._check_cancel(record))
         wait_cancel = cancel_event if cancel_event is not None else record.cancel_event
         check()
-        session = self._session_manager.create_or_get_session(
-            url=req.url,
-            provider=req.provider,
-            style=req.style,
-            voice=req.voice or None,
-            rate=req.rate,
-            start_time=0.0,
-            window_profile="export",
-        )
+        session_kwargs: dict[str, Any] = {
+            "url": req.url,
+            "provider": req.provider,
+            "style": req.style,
+            "voice": req.voice or None,
+            "rate": req.rate,
+            "start_time": 0.0,
+            "window_profile": "export",
+        }
+        if record.prefetched_cues:
+            session_kwargs["cues"] = record.prefetched_cues
+        session = self._session_manager.create_or_get_session(**session_kwargs)
         self._update(record, title=session.title)
         total = len(session.segments)
         if total == 0:
@@ -364,7 +603,12 @@ class DownloadJobManager:
                 resolved_title = self._title_fn(record.video_id)
             except Exception:
                 pass
-            self._update(record, stage=JobStage.PROBING, progress=0.03, message="تجهيز المهمة", title=resolved_title)
+            probing_msg = (
+                f"تجهيز المهمة — {record.preflight_warning}"
+                if record.preflight_warning
+                else "تجهيز المهمة"
+            )
+            self._update(record, stage=JobStage.PROBING, progress=0.03, message=probing_msg, title=resolved_title)
 
             source_video_path: Path | None = None
             source_duration = 0.0

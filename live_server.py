@@ -17,6 +17,7 @@ import threading
 import uuid
 import webbrowser
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 
@@ -824,9 +825,8 @@ def create_live_app(
             ],
         }
 
-    @app.post("/api/jobs")
-    async def create_job(payload: DownloadMergeJobPayload) -> dict[str, Any]:
-        req = DownloadMergeRequest(
+    def _build_job_request(payload: DownloadMergeJobPayload) -> DownloadMergeRequest:
+        return DownloadMergeRequest(
             url=payload.url,
             export_kind=payload.export_kind,
             quality_height=payload.quality_height,
@@ -840,8 +840,23 @@ def create_live_app(
             rate=payload.rate,
             output_dir=_current_output_dir(),
         )
+
+    @app.post("/api/jobs/preflight")
+    async def preflight_job(payload: DownloadMergeJobPayload) -> dict[str, Any]:
+        req = _build_job_request(payload)
         try:
-            return jobs.start_job(req)
+            result = await asyncio.to_thread(jobs.preflight, req)
+            return asdict(result)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TranscriptExtractionError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/jobs")
+    async def create_job(payload: DownloadMergeJobPayload) -> dict[str, Any]:
+        req = _build_job_request(payload)
+        try:
+            return await asyncio.to_thread(jobs.start_job, req)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

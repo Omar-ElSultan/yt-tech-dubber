@@ -1154,10 +1154,48 @@
 
       renderQualities(data.qualities);
       setDownloadFeedback("ok", `تم العثور على ${(data.qualities || []).length} جودة متاحة.`);
+
+      if (state.exportKind !== "video_only" && data.has_english_captions) {
+        const preflight = await fetchJobPreflight(buildDownloadJobPayload(url));
+        if (preflight && preflight.sufficient === false && preflight.message_ar) {
+          setDownloadFeedback("err", preflight.message_ar);
+        }
+      }
     } catch (err) {
       setDownloadFeedback("err", err.message || "تعذّر فحص الفيديو.");
     } finally {
       $("probe-btn").disabled = false;
+    }
+  }
+
+  function buildDownloadJobPayload(url) {
+    return {
+      url,
+      export_kind: state.exportKind,
+      quality_height: Number($("quality-select").value || 1080),
+      output_format: $("format-select").value,
+      audio_mix_mode: $("mix-mode-select").value,
+      duck_volume_pct: Number($("export-duck-slider").value || 12),
+      embed_subtitles: Boolean($("embed-srt-check").checked),
+      provider: "gemini",
+      style: $("style-select").value,
+      tts_engine: "gemini",
+      voice: $("voice-select").value,
+      rate: $("rate-select").value,
+    };
+  }
+
+  async function fetchJobPreflight(payload) {
+    try {
+      const res = await fetch("/api/jobs/preflight", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
     }
   }
 
@@ -1169,22 +1207,17 @@
     }
 
     $("start-job-btn").disabled = true;
-    setDownloadFeedback("", "جاري إضافة المهمة...");
+    setDownloadFeedback("", "جاري فحص الحصة وإضافة المهمة...");
     try {
-      const payload = {
-        url,
-        export_kind: state.exportKind,
-        quality_height: Number($("quality-select").value || 1080),
-        output_format: $("format-select").value,
-        audio_mix_mode: $("mix-mode-select").value,
-        duck_volume_pct: Number($("export-duck-slider").value || 12),
-        embed_subtitles: Boolean($("embed-srt-check").checked),
-        provider: "gemini",
-        style: $("style-select").value,
-        tts_engine: "gemini",
-        voice: $("voice-select").value,
-        rate: $("rate-select").value,
-      };
+      const payload = buildDownloadJobPayload(url);
+      let quotaWarning = "";
+      const preflight = await fetchJobPreflight(payload);
+      if (preflight && preflight.sufficient === false && preflight.message_ar) {
+        quotaWarning = preflight.message_ar;
+        setDownloadFeedback("err", quotaWarning);
+        showToast("err", quotaWarning);
+      }
+
       const res = await fetch("/api/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1193,7 +1226,11 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "تعذّر إنشاء المهمة.");
 
-      setDownloadFeedback("ok", "تمت إضافة المهمة إلى قائمة التنفيذ.");
+      if (quotaWarning) {
+        setDownloadFeedback("err", quotaWarning);
+      } else {
+        setDownloadFeedback("ok", "تمت إضافة المهمة إلى قائمة التنفيذ.");
+      }
       await loadJobs();
       ensureJobsPolling();
     } catch (err) {
