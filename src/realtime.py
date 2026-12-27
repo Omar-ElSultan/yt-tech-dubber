@@ -9,6 +9,7 @@ import queue
 import threading
 import time
 import uuid
+import wave
 from concurrent.futures import CancelledError as FutureCancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +29,7 @@ from src.models import (
 )
 from src.prompts import build_live_segment_prompts
 from src.sanitizer import sanitize_for_tts
+from src.segment_store import SegmentStore, atomic_write_text
 from src.transcript import (
     extract_video_id,
     fetch_transcript_cues,
@@ -99,6 +101,7 @@ class LiveDubbingSession:
         ).hexdigest()[:12]
         self.cache_dir = Path(cache_root) / f"{video_id}_{cache_fingerprint}"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._store = SegmentStore(self.cache_dir)
 
         self._lock = threading.Lock()
         self._demoted_providers: list[str] = []
@@ -116,7 +119,7 @@ class LiveDubbingSession:
         self._slots: dict[int, _SegmentSlot] = {}
         for seg in segments:
             ev = threading.Event()
-            cached = self._load_cached_segment(seg)
+            cached = self._store.load(seg)
             if cached is not None:
                 ev.set()
                 self._slots[seg.index] = _SegmentSlot(
@@ -141,9 +144,6 @@ class LiveDubbingSession:
     @property
     def total_duration(self) -> float:
         return self.segments[-1].end if self.segments else 0.0
-
-    def _meta_path(self, index: int) -> Path:
-        return self.cache_dir / f"seg_{index:04d}.json"
 
     def _voice_lock_path(self) -> Path:
         return self.cache_dir / "voice_lock.json"
@@ -172,50 +172,12 @@ class LiveDubbingSession:
                 "voice": self._locked_voice or "",
                 "model": self._locked_gemini_model or "",
             }
-            lock_file = self._voice_lock_path()
-            tmp = lock_file.with_name(f".voice_lock.{uuid.uuid4().hex}.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(lock_file)
-        except Exception:
-            pass
-
-    def _audio_path(self, index: int) -> Path:
-        return self.cache_dir / f"seg_{index:04d}.mp3"
-
-    def _load_cached_segment(self, seg: TimedSegment) -> DubbedSegment | None:
-        meta_file = self._meta_path(seg.index)
-        if not meta_file.exists():
-            return None
-        try:
-            data = json.loads(meta_file.read_text(encoding="utf-8"))
-            audio_file = self.cache_dir / str(data.get("audio_filename", f"seg_{seg.index:04d}.mp3"))
-            if not audio_file.exists() or audio_file.stat().st_size == 0:
-                return None
-            return DubbedSegment(
-                index=seg.index,
-                start=seg.start,
-                end=seg.end,
-                source_text=seg.text,
-                arabic_text=str(data.get("arabic_text", "")),
-                audio_path=audio_file,
-                audio_duration=float(data.get("audio_duration", seg.duration)),
-                provider=str(data.get("provider", "cache")),
+            atomic_write_text(
+                self._voice_lock_path(),
+                json.dumps(payload, ensure_ascii=False, indent=2),
             )
         except Exception:
-            return None
-
-    def _save_cached_segment(self, dubbed: DubbedSegment) -> None:
-        meta_file = self._meta_path(dubbed.index)
-        payload = {
-            "index": dubbed.index,
-            "start": dubbed.start,
-            "end": dubbed.end,
-            "arabic_text": dubbed.arabic_text,
-            "audio_filename": dubbed.audio_path.name,
-            "audio_duration": dubbed.audio_duration,
-            "provider": dubbed.provider,
-        }
-        meta_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            pass
 
     def find_segment_index_for_time(self, time_sec: float) -> int:
         """Return the segment index covering time_sec (or nearest upcoming segment)."""
@@ -405,24 +367,21 @@ class LiveDubbingSession:
             if self._stop_event.is_set():
                 return
 
-            tts_meta: dict[str, str] = {}
-            target_mp3 = self._audio_path(index)
-            actual_path = synthesize_speech(
+            pcm_bytes, sample_rate, tts_meta = synthesize_speech(
                 arabic_text,
-                target_mp3,
                 voice=eff_voice,
                 rate=self.rate,
                 style=self.style,
                 gemini_client=self._gemini_tts_client,
                 gemini_clients=self._gemini_tts_clients,
                 preferred_model=eff_model,
-                result_meta=tts_meta,
+                return_pcm=True,
             )
 
             if self._stop_event.is_set():
                 return
 
-            winning_voice = (tts_meta.get("voice") or "").strip()
+            winning_voice = (tts_meta.get("voice") or "").strip() or eff_voice
             winning_model = (tts_meta.get("model") or "").strip()
             with self._lock:
                 lock_changed = False
@@ -446,25 +405,50 @@ class LiveDubbingSession:
                 if lock_changed:
                     self._save_voice_lock_locked()
 
+            dubbed = self._store.save(
+                seg,
+                arabic_text=arabic_text,
+                pcm=pcm_bytes,
+                sample_rate=sample_rate,
+                provider=provider_name,
+                tts_model=winning_model,
+                voice=winning_voice,
+            )
+
             if self._auto_fit_duration:
-                audio_duration = fit_audio_to_window(actual_path, target_duration=seg.duration)
-            else:
-                audio_duration = seg.duration
+                before_size = dubbed.audio_path.stat().st_size
+                before_duration = dubbed.audio_duration
+                fitted_duration = fit_audio_to_window(
+                    dubbed.audio_path, target_duration=seg.duration
+                )
+                if self._stop_event.is_set():
+                    return
+                if (
+                    dubbed.audio_path.exists()
+                    and (
+                        dubbed.audio_path.stat().st_size != before_size
+                        or abs(fitted_duration - before_duration) > 1e-4
+                    )
+                ):
+                    fitted_pcm = b""
+                    fitted_sr = sample_rate
+                    with wave.open(str(dubbed.audio_path), "rb") as wf:
+                        if wf.getnchannels() == 1 and wf.getsampwidth() == 2:
+                            fitted_sr = wf.getframerate()
+                            fitted_pcm = wf.readframes(wf.getnframes())
+                    if fitted_pcm:
+                        dubbed = self._store.save(
+                            seg,
+                            arabic_text=arabic_text,
+                            pcm=fitted_pcm,
+                            sample_rate=fitted_sr,
+                            provider=provider_name,
+                            tts_model=winning_model,
+                            voice=winning_voice,
+                        )
 
             if self._stop_event.is_set():
                 return
-
-            dubbed = DubbedSegment(
-                index=seg.index,
-                start=seg.start,
-                end=seg.end,
-                source_text=seg.text,
-                arabic_text=arabic_text,
-                audio_path=actual_path,
-                audio_duration=audio_duration,
-                provider=provider_name,
-            )
-            self._save_cached_segment(dubbed)
 
             with self._lock:
                 slot = self._slots[index]

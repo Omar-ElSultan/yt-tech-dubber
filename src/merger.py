@@ -226,10 +226,15 @@ def _decode_segment_pcm(
     sample_rate: int,
     ffmpeg_bin: str | None = None,
 ) -> np.ndarray:
-    """Decode a segment audio file into mono signed 16-bit PCM samples at sample_rate."""
+    """Decode a segment audio file into mono signed 16-bit PCM samples at sample_rate.
+
+    Uses a direct wave fast-path when the input is already mono 16-bit WAV at `sample_rate`,
+    and falls back to FFmpeg to decode compressed formats or resample mismatched WAV rates.
+    """
     if not audio_path.exists():
         raise MergeError(f"Segment audio missing: {audio_path}")
 
+    needs_resample = False
     if audio_path.suffix.lower() == ".wav":
         try:
             with wave.open(str(audio_path), "rb") as wf:
@@ -238,13 +243,24 @@ def _decode_segment_pcm(
                     and wf.getsampwidth() == _SAMPLE_WIDTH_BYTES
                     and wf.getframerate() == sample_rate
                 ):
-                    raw = wf.readframes(wf.getnframes())
-                    return np.frombuffer(raw, dtype=np.int16).copy()
+                    header_frames = wf.getnframes()
+                    if header_frames == 0:
+                        return np.zeros(0, dtype=np.int16)
+                    raw = wf.readframes(header_frames)
+                    if len(raw) == header_frames * _SAMPLE_WIDTH_BYTES:
+                        return np.frombuffer(raw, dtype=np.int16).copy()
+                else:
+                    needs_resample = True
         except Exception:
             pass
 
     ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
     if not ffmpeg:
+        if needs_resample:
+            raise MergeError(
+                f"ffmpeg is required to resample '{audio_path.name}' to {sample_rate}Hz "
+                "but was not found on PATH."
+            )
         raise MergeError("ffmpeg is required to decode segment audio but was not found on PATH.")
 
     cmd = [

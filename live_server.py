@@ -93,6 +93,8 @@ _EXTRA_MIME_TYPES = {
     ".mkv": "video/x-matroska",
     ".webm": "video/webm",
     ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
     ".opus": "audio/ogg; codecs=opus",
     ".srt": "text/plain; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",
@@ -762,7 +764,7 @@ def create_live_app(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-        media_type = "audio/wav" if dubbed.audio_path.suffix.lower() == ".wav" else "audio/mpeg"
+        media_type = _media_type_for(dubbed.audio_path)
         return FileResponse(
             path=str(dubbed.audio_path),
             media_type=media_type,

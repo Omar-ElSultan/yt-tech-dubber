@@ -12,7 +12,7 @@ import threading
 import time
 import wave
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence, overload
 
 from src.diagnostics import log_event, log_issue
 from src.models import (
@@ -26,6 +26,7 @@ from src.models import (
     VOICE_PRESETS,
 )
 from src.secrets_store import get_gemini_api_keys
+from src.segment_store import atomic_write_bytes, encode_pcm_wav_bytes
 
 _WINDOWS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RATE_RE = re.compile(r"^([+-]?\d+)%?$")
@@ -284,43 +285,15 @@ def _encode_pcm_to_audio(
     pcm_bytes: bytes,
     output_mp3: Path,
     *,
+    sample_rate: int = GEMINI_PCM_SAMPLE_RATE,
     rate_pct: int = 0,
     ffmpeg_bin: str | None = None,
 ) -> Path:
-    """Encode 24kHz 16-bit mono PCM bytes to MP3 via ffmpeg (or WAV fallback if ffmpeg missing)."""
-    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
-    if ffmpeg:
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-f",
-            "s16le",
-            "-ar",
-            str(GEMINI_PCM_SAMPLE_RATE),
-            "-ac",
-            "1",
-            "-i",
-            "-",
-        ]
-        if rate_pct != 0:
-            tempo = max(0.5, min(2.0, 1.0 + (rate_pct / 100.0)))
-            cmd.extend(["-filter:a", f"atempo={tempo:.3f}"])
-        cmd.extend(["-codec:a", "libmp3lame", "-qscale:a", "2", str(output_mp3)])
-        subprocess.run(
-            cmd,
-            input=pcm_bytes,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return output_mp3
-
-    wav_path = output_mp3.with_suffix(".wav")
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(GEMINI_PCM_SAMPLE_RATE)
-        wf.writeframes(pcm_bytes)
+    """Write 16-bit mono PCM bytes to a lossless WAV file atomically (no lossy encode or atempo)."""
+    _ = rate_pct, ffmpeg_bin
+    wav_path = Path(output_mp3).with_suffix(".wav")
+    wav_bytes = encode_pcm_wav_bytes(pcm_bytes, sample_rate)
+    atomic_write_bytes(wav_path, wav_bytes)
     return wav_path
 
 
@@ -351,6 +324,28 @@ def _resolve_tts_slots(
     return [_get_or_create_client(k) for k in keys]
 
 
+@overload
+def synthesize_speech_gemini(
+    text: str,
+    output_mp3: Path | str | None = None,
+    *,
+    voice: str = DEFAULT_GEMINI_VOICE_ID,
+    rate: int | str = DEFAULT_SPEECH_RATE,
+    style: ArabicStyle = ArabicStyle.EGYPTIAN,
+    api_key: str | None = None,
+    api_keys: Sequence[str] | None = None,
+    model: str | None = None,
+    client: Any = None,
+    clients: Sequence[Any] | None = None,
+    max_chunk_chars: int = DEFAULT_GEMINI_TTS_CHUNK_CHARS,
+    max_retries: int = 3,
+    retry_base_delay: float | None = None,
+    result_meta: dict[str, str] | None = None,
+    return_pcm: Literal[True],
+) -> tuple[bytes, int, dict[str, str]]: ...
+
+
+@overload
 def synthesize_speech_gemini(
     text: str,
     output_mp3: Path | str,
@@ -367,18 +362,42 @@ def synthesize_speech_gemini(
     max_retries: int = 3,
     retry_base_delay: float | None = None,
     result_meta: dict[str, str] | None = None,
-) -> Path:
+    return_pcm: Literal[False] = False,
+) -> Path: ...
+
+
+def synthesize_speech_gemini(
+    text: str,
+    output_mp3: Path | str | None = None,
+    *,
+    voice: str = DEFAULT_GEMINI_VOICE_ID,
+    rate: int | str = DEFAULT_SPEECH_RATE,
+    style: ArabicStyle = ArabicStyle.EGYPTIAN,
+    api_key: str | None = None,
+    api_keys: Sequence[str] | None = None,
+    model: str | None = None,
+    client: Any = None,
+    clients: Sequence[Any] | None = None,
+    max_chunk_chars: int = DEFAULT_GEMINI_TTS_CHUNK_CHARS,
+    max_retries: int = 3,
+    retry_base_delay: float | None = None,
+    result_meta: dict[str, str] | None = None,
+    return_pcm: bool = False,
+) -> Path | tuple[bytes, int, dict[str, str]]:
     """Synthesize Arabic + English tech terms via Google AI Studio TTS with multi-key rotation."""
     from google.genai import types
 
     cleaned_text = (text or "").strip()
     if not cleaned_text:
         raise ValueError("Cannot synthesize speech from an empty script.")
+    if not return_pcm and output_mp3 is None:
+        raise ValueError("output_mp3 is required when return_pcm is False.")
 
-    rate_pct = parse_speech_rate_pct(rate)
+    parse_speech_rate_pct(rate)
     chosen_voice = resolve_voice(voice)
-    mp3_path = Path(output_mp3)
-    mp3_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path = Path(output_mp3) if output_mp3 is not None else None
+    if not return_pcm and out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
 
     is_injected_client = client is not None or bool(clients)
     effective_retry_delay = (
@@ -538,15 +557,41 @@ def synthesize_speech_gemini(
             raise RuntimeError(friendly) from last_err
         pcm_buffer.extend(piece_pcm)
 
+    meta = {
+        "engine": "gemini",
+        "voice": chosen_voice,
+        "model": winning_model,
+        "key_slot": winning_slot,
+    }
     if result_meta is not None:
-        result_meta["engine"] = "gemini"
-        result_meta["voice"] = chosen_voice
-        result_meta["model"] = winning_model
-        result_meta["key_slot"] = winning_slot
+        result_meta.update(meta)
 
-    return _encode_pcm_to_audio(bytes(pcm_buffer), mp3_path, rate_pct=rate_pct)
+    raw_pcm = bytes(pcm_buffer)
+    if return_pcm:
+        return raw_pcm, GEMINI_PCM_SAMPLE_RATE, meta
+
+    assert out_path is not None
+    return _encode_pcm_to_audio(raw_pcm, out_path, sample_rate=GEMINI_PCM_SAMPLE_RATE)
 
 
+@overload
+def synthesize_speech(
+    text: str,
+    output_mp3: Path | str | None = None,
+    *,
+    voice: str = DEFAULT_VOICE_ID,
+    rate: int | str = DEFAULT_SPEECH_RATE,
+    style: ArabicStyle = ArabicStyle.EGYPTIAN,
+    gemini_client: Any = None,
+    gemini_clients: Sequence[Any] | None = None,
+    max_chunk_chars: int | None = None,
+    preferred_model: str | None = None,
+    result_meta: dict[str, str] | None = None,
+    return_pcm: Literal[True],
+) -> tuple[bytes, int, dict[str, str]]: ...
+
+
+@overload
 def synthesize_speech(
     text: str,
     output_mp3: Path | str,
@@ -559,7 +604,24 @@ def synthesize_speech(
     max_chunk_chars: int | None = None,
     preferred_model: str | None = None,
     result_meta: dict[str, str] | None = None,
-) -> Path:
+    return_pcm: Literal[False] = False,
+) -> Path: ...
+
+
+def synthesize_speech(
+    text: str,
+    output_mp3: Path | str | None = None,
+    *,
+    voice: str = DEFAULT_VOICE_ID,
+    rate: int | str = DEFAULT_SPEECH_RATE,
+    style: ArabicStyle = ArabicStyle.EGYPTIAN,
+    gemini_client: Any = None,
+    gemini_clients: Sequence[Any] | None = None,
+    max_chunk_chars: int | None = None,
+    preferred_model: str | None = None,
+    result_meta: dict[str, str] | None = None,
+    return_pcm: bool = False,
+) -> Path | tuple[bytes, int, dict[str, str]]:
     """Unified TTS entry point backed exclusively by Google AI Studio Gemini Native TTS."""
     return synthesize_speech_gemini(
         text,
@@ -572,6 +634,7 @@ def synthesize_speech(
         clients=gemini_clients,
         max_chunk_chars=max_chunk_chars or DEFAULT_GEMINI_TTS_CHUNK_CHARS,
         result_meta=result_meta,
+        return_pcm=return_pcm,
     )
 
 
