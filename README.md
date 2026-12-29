@@ -181,7 +181,7 @@ All server routes bind to `127.0.0.1:8765` by default. Cross-origin requests fro
 
 ```powershell
 # 1. Clone the repository
-git clone https://github.com/<your-username>/yt-tech-dubber.git
+git clone https://github.com/Omar-ElSultan/yt-tech-dubber.git
 cd yt-tech-dubber
 
 # 2. Create and activate a virtual environment
@@ -295,7 +295,7 @@ winget install --id JRSoftware.InnoSetup --scope user
 
 ## Testing & Verification
 
-All **229 unit and integration tests** run completely offline and deterministically (using `tests/fakes.py` `FakeGeminiClient` — no live API keys or network calls required):
+All **243 unit and integration tests** run completely offline and deterministically (using `tests/fakes.py` `FakeGeminiClient` — no live API keys or network calls required):
 
 ```powershell
 # Run full offline test suite

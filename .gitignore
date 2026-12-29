@@ -17,3 +17,6 @@ venv/
 *.egg-info/
 dist/
 build/
+
+# Local scratch notes
+.scratch/
